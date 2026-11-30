@@ -31,8 +31,12 @@
 //! attestation and expiry are recorded as a re-attestation (counted). A
 //! refusal is logged and the part keeps its attestation; another request is
 //! made no sooner than 10 minutes later. `expirationBlock` 0 is never
-//! re-attested. Whether the API renews an expired standard (2000) message at
-//! all is UNVERIFIED (plan.md); nothing here depends on it.
+//! re-attested. Standard (2000) messages carry 0 on mainnet (T-005-11,
+//! plan.md), so this path is for a message that carries an expiry.
+//!
+//! **For `cctp_unminted`.** What the API last answered about a burned part,
+//! and the `delayReason` it gave, are kept with its schedule
+//! (`attestation_seen`) and named by the alert (`sweeper_unminted.rs`).
 
 use super::Sweeper;
 use crate::attestation::{AttestationError, AttestedMessage, CompleteMessage, MessagesAnswer};
@@ -108,6 +112,11 @@ pub(super) struct PartPoll {
     reattest_asked_at: Option<u64>,
     /// A re-attestation was accepted and its new message has not been seen.
     awaiting_reattest: bool,
+    /// What the API last said about a burned part, for `cctp_unminted`
+    /// (`sweeper_unminted.rs`); none before the first answer.
+    seen: Option<String>,
+    /// Circle's `delayReason` in the last answer that listed the message.
+    delay_reason: Option<String>,
 }
 
 impl Sweeper {
@@ -173,6 +182,29 @@ impl Sweeper {
 
     fn with_poll<T>(&self, id: i64, f: impl FnOnce(&mut PartPoll) -> T) -> T {
         f(self.attest_polls.lock().unwrap().entry(id).or_default())
+    }
+
+    /// Notes what the API said about a burned part, for `cctp_unminted`.
+    /// `delay` is `Some` only for an answer that listed the message, whose
+    /// `delayReason` (or its absence) replaces the one kept.
+    fn note_seen(&self, id: i64, status: impl Into<String>, delay: Option<Option<String>>) {
+        let status = status.into();
+        self.with_poll(id, |p| {
+            p.seen = Some(status);
+            if let Some(d) = delay {
+                p.delay_reason = d;
+            }
+        });
+    }
+
+    /// What the API last said about a burned part, and the `delayReason` it
+    /// gave, if any (`cctp_unminted`).
+    pub(super) fn attestation_seen(&self, id: i64) -> (Option<String>, Option<String>) {
+        self.attest_polls
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map_or((None, None), |p| (p.seen.clone(), p.delay_reason.clone()))
     }
 
     /// Notes a failed request of a part: its next poll, and a warning on the
@@ -249,6 +281,7 @@ impl Sweeper {
         }
         match answer {
             Ok(MessagesAnswer::Pending) => {
+                self.note_seen(part.id, "not found (404 or an empty list)", Some(None));
                 debug!(
                     "[{}] burn {} is not attested yet",
                     self.chain.name, burn.tx_hash
@@ -256,6 +289,7 @@ impl Sweeper {
                 Ok(())
             }
             Ok(MessagesAnswer::Messages(list)) => {
+                let reason = list.iter().find_map(|m| m.delay_reason.clone());
                 match select_message(&list, &burn_message, None) {
                     Selected::Found(c, mint) => {
                         self.record(part, c, false).await?;
@@ -265,7 +299,7 @@ impl Sweeper {
                         Ok(())
                     }
                     Selected::Pending => {
-                        let reason = list.iter().find_map(|m| m.delay_reason.as_deref());
+                        self.note_seen(part.id, "pending_confirmations", Some(reason.clone()));
                         debug!(
                             "[{}] burn {} awaits confirmations (delay reason {reason:?})",
                             self.chain.name, burn.tx_hash
@@ -273,6 +307,11 @@ impl Sweeper {
                         Ok(())
                     }
                     Selected::Refused(why) => {
+                        self.note_seen(
+                            part.id,
+                            format!("no usable attestation ({why})"),
+                            Some(reason),
+                        );
                         self.note_failure(
                             part,
                             "no usable attestation",
@@ -285,10 +324,12 @@ impl Sweeper {
                 }
             }
             Err(AttestationError::RateLimited) => {
+                self.note_seen(part.id, "rate limited (429)", None);
                 self.note_rate_limited(hub, part);
                 Ok(())
             }
             Err(AttestationError::Malformed(why)) => {
+                self.note_seen(part.id, "malformed answer", None);
                 self.note_failure(
                     part,
                     "malformed attestation answer",
@@ -299,6 +340,7 @@ impl Sweeper {
                 Ok(())
             }
             Err(e) => {
+                self.note_seen(part.id, format!("request failed ({})", brief(&e)), None);
                 self.note_failure(
                     part,
                     "attestation request failed",

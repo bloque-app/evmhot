@@ -4094,3 +4094,175 @@ async fn req_wh_12_held_back_settlements_are_logged_at_most_hourly() {
 /// F-005 T-005-09: the relayer, on the destination.
 #[path = "sweep_relay_tests.rs"]
 mod relay;
+
+// ------------------------------------------------------------ cctp_unminted
+
+fn unminted_alerts(log: &LogBuf) -> Vec<String> {
+    log.text()
+        .lines()
+        .filter(|l| l.contains("EVMHOT_ALERT kind=cctp_unminted"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// REQ-SW-18, REQ-OB-4: a part in flight with no passed mint raises
+/// `cctp_unminted` 60 minutes after its burn was accepted, not before, then
+/// hourly, naming the burn, the attestation status and Circle's
+/// `delayReason`; attested, it names `complete` and its nonce; once minted it
+/// is raised no more and its spell is closed.
+#[tokio::test]
+async fn req_sw_18_cctp_unminted_an_hour_after_the_burn_then_hourly_until_minted() {
+    let (log, _guard) = capture_logs();
+    let w = World::new().await;
+    let a = w.attesting();
+    let key = w.burn_parts(&a.sweeper, "user_1", 5 * USDC, 1).await;
+    let part = w.parts(&key)[0].clone();
+    let burn = burn_tx_of(&part);
+    a.iris.set_mode(IrisMode::PendingConfirmations);
+    a.iris.set_delay_reason(Some("insufficient_fee"));
+
+    a.clock.advance(600);
+    w.pass(&a.sweeper).await;
+    a.clock.advance(2999); // T0 + 3599
+    w.pass(&a.sweeper).await;
+    assert!(
+        unminted_alerts(&log).is_empty(),
+        "nothing before 60 minutes"
+    );
+    assert!(!a.sweeper.unminted_raised(part.id));
+
+    a.clock.advance(1); // T0 + 3600
+    w.pass(&a.sweeper).await;
+    let alerts = unminted_alerts(&log);
+    assert_eq!(alerts.len(), 1, "at 60 minutes");
+    let first = &alerts[0];
+    assert!(
+        first.contains(&format!(
+            "EVMHOT_ALERT kind=cctp_unminted network=base deposit=base:{key} tx={burn} "
+        )),
+        "{first}"
+    );
+    assert!(
+        first.contains("3600s after its burn was accepted"),
+        "{first}"
+    );
+    assert!(
+        first.contains("attestation pending_confirmations; delayReason insufficient_fee"),
+        "{first}"
+    );
+    assert!(a.sweeper.unminted_raised(part.id));
+
+    w.pass(&a.sweeper).await;
+    a.clock.advance(3599); // T0 + 7199
+    w.pass(&a.sweeper).await;
+    assert_eq!(unminted_alerts(&log).len(), 1, "not again within the hour");
+    a.clock.advance(1); // T0 + 7200
+    w.pass(&a.sweeper).await;
+    assert_eq!(unminted_alerts(&log).len(), 2, "again after an hour");
+
+    // Attested, still not minted.
+    a.iris.set_delay_reason(None);
+    a.iris.set_mode(IrisMode::Complete);
+    a.clock.advance(60);
+    w.pass(&a.sweeper).await;
+    let part = w.parts(&key)[0].clone();
+    assert_eq!(part.state, PartState::Attested);
+    assert_eq!(unminted_alerts(&log).len(), 2);
+    a.clock.advance(3540); // T0 + 10800
+    w.pass(&a.sweeper).await;
+    let alerts = unminted_alerts(&log);
+    assert_eq!(alerts.len(), 3);
+    let nonce = &part.attestation.as_ref().unwrap().nonce;
+    assert!(
+        alerts[2].contains(&format!("attestation complete (nonce {nonce}")),
+        "{}",
+        alerts[2]
+    );
+    assert!(!alerts[2].contains("mint:"), "the nonce is unused");
+
+    // Minted by someone else: the spell closes and nothing more is raised.
+    w.relay_by_other(&[attested_of(&part)]);
+    w.bury_dst();
+    w.pass(&a.sweeper).await;
+    assert_eq!(w.parts(&key)[0].state, PartState::Minted);
+    assert!(!a.sweeper.unminted_raised(part.id));
+    assert!(log
+        .text()
+        .contains("is no longer in flight; cctp_unminted closed"));
+    for _ in 0..3 {
+        a.clock.advance(3600);
+        w.pass(&a.sweeper).await;
+    }
+    assert_eq!(unminted_alerts(&log).len(), 3);
+}
+
+/// REQ-SW-18, REQ-OB-4 (T-005-08's cases): a part whose nonce is used on the
+/// destination but whose mint never passes the check, or whose used nonce has
+/// no mint found up to the detection height, raises `cctp_unminted` at 60
+/// minutes, naming what the mint lookup found.
+#[tokio::test]
+async fn req_sw_18_cctp_unminted_names_a_used_nonce_with_no_passing_mint() {
+    for refused in [true, false] {
+        let (log, _guard) = capture_logs();
+        let w = World::new().await;
+        let a = w.attesting();
+        let key = w.attested_parts(&a, 5 * USDC, 1).await; // clock at T0 + 600
+        let part = w.parts(&key)[0].clone();
+        let mint = w.relay_by_other(&[attested_of(&part)]);
+        if refused {
+            spoil_mint(&w, mint, Spoil::Amount);
+        } else {
+            w.dst_endpoint.lock().unwrap().empty_get_logs = u32::MAX;
+        }
+        w.bury_dst();
+        w.pass(&a.sweeper).await;
+        a.clock.advance(2999);
+        w.pass(&a.sweeper).await;
+        assert!(unminted_alerts(&log).is_empty(), "refused {refused}");
+        a.clock.advance(1);
+        w.pass(&a.sweeper).await;
+        let alerts = unminted_alerts(&log);
+        assert_eq!(alerts.len(), 1, "refused {refused}");
+        let want = if refused {
+            format!("mint: {mint} used the nonce but its mint does not pass: minted")
+        } else {
+            format!(
+                "mint: nonce {} is used on {} but no mint that passes was found between block",
+                part.attestation.as_ref().unwrap().nonce,
+                part.params.destination
+            )
+        };
+        assert!(alerts[0].contains(&want), "{}", alerts[0]);
+        assert_eq!(w.parts(&key)[0].state, PartState::Attested);
+    }
+}
+
+/// REQ-SW-18: the plain-chain rule. A network with no `cctp_burn` target
+/// raises no `cctp_unminted` and reads no part for it, however long it runs.
+#[tokio::test]
+async fn req_sw_18_a_plain_token_raises_no_cctp_unminted() {
+    let (log, _guard) = capture_logs();
+    let w = World::new().await;
+    let a = w.attesting();
+    let mut plain = w.config("\"hold\"");
+    for target in plain.token_targets.values_mut() {
+        target.kind = crate::config::TargetKind::Transfer;
+        target.address = Some(OTHERS_TARGET.to_string());
+        target.cctp = None;
+        target.per_transfer = false;
+        target.min = None;
+        target.max = None;
+    }
+    let hub = AttestationHub::with_api(a.spoiler.clone(), a.clock.clone());
+    let sweeper = w.sweeper(plain).with_attestation(hub);
+    let _key = w.deposit("user_1", 1, 5 * USDC);
+    for _ in 0..4 {
+        a.clock.advance(3600);
+        w.pass(&sweeper).await;
+        w.mine();
+        w.bury();
+    }
+    assert!(unminted_alerts(&log).is_empty());
+    assert!(!log.text().contains("cctp_unminted"));
+    assert_eq!(sweeper.parts_reads(), 0, "no part is read");
+}

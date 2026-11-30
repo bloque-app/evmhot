@@ -811,7 +811,8 @@ impl CctpChain {
         *st.bal.entry(to).or_default() += amount;
         st.supply += amount;
         let tok = self.dep.token;
-        // UNVERIFIED: FiatToken emits `Mint` and then `Transfer(0x0 -> to)`.
+        // VERIFIED on mainnet (T-005-11, Polygon USDC): FiatToken emits `Mint`
+        // and then `Transfer(0x0 -> to)`.
         logs.push(RawLog::of(
             tok,
             &IErc20::Mint {
@@ -837,7 +838,8 @@ impl CctpChain {
         st.bal.insert(minter, bal.saturating_sub(amount));
         st.supply = st.supply.saturating_sub(amount);
         let tok = self.dep.token;
-        // UNVERIFIED: FiatToken emits `Burn` and then `Transfer(minter -> 0x0)`.
+        // VERIFIED on mainnet (T-005-11, Base USDC): FiatToken emits `Burn` and
+        // then `Transfer(minter -> 0x0)`.
         logs.push(RawLog::of(
             tok,
             &IErc20::Burn {
@@ -1534,10 +1536,14 @@ pub async fn serve_endpoint(chain: SharedCctp, overrides: SharedEndpoint) -> Moc
 /// How the stub answers `GET /v2/messages/{domain}?transactionHash=`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IrisMode {
-    /// Not found: pending as a 404, `{"code": 404, "message": "Not found."}`
-    /// (documented by Circle).
+    /// Not found: pending as a 404 with the body the real API gave for a
+    /// transaction it had not indexed, `{"error": "Message not found for
+    /// provided parameters"}` (observed, T-005-11; Circle documents
+    /// `{"code": 404, "message": "Not found."}`).
     NotFound,
-    /// Pending as `{"messages": []}`. UNVERIFIED: whether the real API ever
+    /// Pending as `{"messages": []}`. Not seen from the real API, which
+    /// answered an unindexed transaction with a 404 (T-005-11); kept because
+    /// evmhot reads it as pending too. Whether the real API ever
     /// answers this way.
     EmptyList,
     /// 429. UNVERIFIED: Circle documents no 429, so the body is invented.
@@ -1598,6 +1604,15 @@ pub struct IrisStub {
     source: SharedCctp,
     dest: SharedCctp,
     inner: Mutex<IrisInner>,
+}
+
+/// What the real `GET /v2/messages` answered for a transaction it had not
+/// indexed (observed on 30 Nov 2026, T-005-11; not Circle's documented shape).
+fn messages_not_found() -> (u16, String) {
+    (
+        404,
+        r#"{"error":"Message not found for provided parameters"}"#.to_string(),
+    )
 }
 
 /// Circle's documented error body: `{"code": n, "message": ...}`.
@@ -1831,7 +1846,7 @@ impl IrisStub {
         let (raws, burn_block, src_head) = {
             let src = self.source.lock().unwrap();
             if domain != src.local_domain {
-                return error_body(404);
+                return messages_not_found();
             }
             (
                 src.messages_sent(tx),
@@ -1840,13 +1855,13 @@ impl IrisStub {
             )
         };
         match mode {
-            IrisMode::NotFound => error_body(404),
+            IrisMode::NotFound => messages_not_found(),
             IrisMode::EmptyList => (200, r#"{"messages":[]}"#.to_string()),
             IrisMode::RateLimited => error_body(429),
             IrisMode::ServerError => error_body(500),
             IrisMode::PendingConfirmations | IrisMode::Complete => {
                 let Some(burn_block) = burn_block.filter(|_| !raws.is_empty()) else {
-                    return error_body(404); // not indexed, or the burn left the chain
+                    return messages_not_found(); // not indexed, or the burn left the chain
                 };
                 let attested_now =
                     mode == IrisMode::Complete && src_head >= burn_block + g.finality_delay_blocks;
@@ -1881,9 +1896,10 @@ impl IrisStub {
     ///
     /// Eligibility is INVENTED where Circle is silent: the message must be
     /// pre-finality (executed below 2000) or past its `expirationBlock`;
-    /// anything else is `400 Bad request.`. Renewing the expiry of an expired
-    /// standard message is UNVERIFIED (the reviewer's reading of the page is
-    /// that only pre-finality messages are covered).
+    /// anything else is `400 Bad request.`. Renewing an expiry is what
+    /// Circle's guide describes for fast messages; standard (2000) messages
+    /// carry `expirationBlock` 0 on mainnet (T-005-11), so evmhot never asks
+    /// for theirs, and only a test that gives one an expiry reaches this.
     pub fn http_reattest(&self, nonce: B256) -> (u16, String) {
         let mut g = self.inner.lock().unwrap();
         g.requests.push(format!("POST /v2/reattest/{nonce}"));

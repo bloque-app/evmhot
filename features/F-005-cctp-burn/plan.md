@@ -62,17 +62,42 @@ then a mint that evmhot relays or finds already relayed. `deposit_swept` reports
   - a mint short of the burn, and `cctp_unminted`.
 - **Interfaces.** Function signatures, event layouts, `usedNonces`, the attestation and re-attestation responses come
   from Circle's verified V2 source and API documentation at build time, not from this plan.
-- **Unverified points, to check before production:**
-  - whether standard messages carry a non-zero `expirationBlock`;
-  - whether re-attestation applies to them: Circle's reference for `POST /v2/reattest/{nonce}` describes it as
-    re-attesting a pre-finality message as finalized, and states no other eligibility. The reviewer's reading is that
-    it does not renew the `expirationBlock` of an expired standard (2000) message, so the expiry path may have no
-    remedy but a new burn; the fake chain's stub renews it, and that is an assumption;
-  - whether the API answers 404 or an empty list for a transaction it hasn't indexed, and what a 429 looks like
-    (Circle documents only 400 and 404, each as `{code, message}`);
-  - that USDC's mint emits `Transfer(0x0 → to)`.
+- **The points once unverified, settled on 30 Nov 2026 (T-005-11)** from read-only evidence on mainnet and Circle's
+  public API (`cargo test --lib cctp_fork -- --ignored --nocapture`, `src/cctp_fork_tests.rs`):
+  - **Standard messages carry `expirationBlock` 0: they never expire.** Every one of the 821 standard (2000) burn
+    messages received on Polygon in blocks 98,214,439 to 98,244,438 has `expirationBlock` 0; all 229 fast (1000)
+    ones carry one (for example `0x86bbed5f…5ebc` at block 98,235,557, expiring at 98,278,753). The fork test
+    repeats the count over 10,000 blocks. Iris agrees for the burn
+    `0xb15087bbd20fd97849b635d03bacf293f9ae897e73fb7b80c164afcba265aff7` (Base block 64,398,875): its
+    `decodedMessageBody.expirationBlock` is `"0"`, and its mint
+    `0xf855e8e6ef42b4b80968608b7c1cd180563982b4836f46b4f91db18e3d32f0c5` (Polygon block 98,243,949) received a body
+    with expiry 0. evmhot never re-attests a message with expiry 0 (`sweeper_attest.rs`), so standard parts never
+    take the expiry path.
+  - **Re-attestation is moot for standard transfers.** Circle's API reference describes `POST /v2/reattest/{nonce}`
+    as re-attesting "the pre-finality message" as finalized, and names no other eligibility. Circle's technical
+    guide places the 24-hour `expirationBlock` under Fast Transfers: an expired fast burn "is not permanently
+    stuck", and re-attestation gives it a refreshed `expirationBlock`. With standard messages at expiry 0, nothing
+    evmhot sends needs it. The fake chain's stub still renews an expiry, for the code path only. No re-attestation
+    was requested of the real API.
+  - **An unindexed transaction is a 404.** `GET /v2/messages/6?transactionHash=<random 32 bytes>` answered `404`
+    with `{"error":"Message not found for provided parameters"}`, not Circle's documented `{code, message}` and
+    not an empty list. evmhot reads any 404 as pending and ignores its body, so either shape works. What a 429
+    looks like is still unseen: none was provoked.
+  - **USDC's mint emits `Transfer(0x0 → recipient)`.** In the mint receipt of a standard Base-to-Polygon transfer
+    (burn `0xff05f936dba83f19e90cf25c1850d66eca86ef07b64df99e9fec2fa7eb09ef87`, Base block 64,394,113; mint
+    `0x85154f3b63d1a89b362c28e09d8546f95eb80d4b108e19f78a5765d7ac0de6ab`, Polygon block 98,243,384), the
+    message's call emits, in order: USDC `Mint(minter, to, amount)`, USDC `Transfer(0x0 → recipient, amount)`,
+    the messenger's `MintAndWithdraw(recipient, amount, token, feeCollected 0)`, then the transmitter's
+    `MessageReceived`. Polygon's fee log comes after. So the `Transfer` sits between the previous
+    `MessageReceived` (or the receipt's start) and this one, as `REQ-SW-18` takes it, and `evaluate_mint_receipt`
+    passes on that receipt with the coordinate at the `Transfer` (log 668).
+  - **Also seen.** Iris reports `destinationMintTxHash` for a standard message that was not forwarded, so the mint
+    lookup's first step applies to ordinary relays. The messenger's `getMinFeeAmount` reverts on Base, so the fee
+    reads as zero. Base now makes a block about every 0.2 s (Polygon about every 1.5 s), measured over 100,000
+    blocks: a window counted in Base blocks is ten times shorter than at 2 s.
 - **A read-only fork test** against Base and Polygon mainnet, for the call encodings and the deployed contracts'
-  events.
+  events: `src/cctp_fork_tests.rs`, `#[ignore]`d; endpoints overridable by `CCTP_FORK_BASE_RPC` and
+  `CCTP_FORK_POLYGON_RPC`.
 - **The rollout gate.** Every consumer of the listed clients' Base `deposit_swept` confirms it reads 1.1.0, and the
   runbook lists them.
   Then a real 1 USDC test deposit on Base to the test environment, which the owner sends (a reserved step on the
