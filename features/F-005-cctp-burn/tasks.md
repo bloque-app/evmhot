@@ -20,7 +20,10 @@
   swept, and must then stop counting a minted part whose mint it records as a sweep, or that amount is paid
   twice). A deposit whose only cover is a `landed` part stays where it is, for an operator.
 - T-005-06 Sender check: two endpoints, one stored verdict, 7702; `contract_sender` and `sender_unchecked`.
-- T-005-07 Attestation client: timing, 404 and empty answers, the 5-minute 429 pause, re-attestation.
+- T-005-07 Attestation client: timing, 404 and empty answers, the 5-minute 429 pause, re-attestation. Done
+  (`attestation_client.rs`, `sweeper_attest.rs`): a part's first poll is 10 minutes after its stored `accepted_at`,
+  so no migration; a `Malformed` or foreign answer is logged and retried (no alert kind exists); a message within
+  100 destination blocks of a non-zero `expirationBlock` is re-attested, and a refusal only logged.
 - T-005-08 Mint lookup and the coordinate between `MessageReceived` logs; batched relays by others.
   - [ ] A minted part stops counting in `remaining_owed` once its mint is recorded as the deposit's sweep, so its
     amount is never paid twice (a recorded sweep and a part).

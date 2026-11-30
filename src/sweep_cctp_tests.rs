@@ -1844,3 +1844,460 @@ async fn req_sw_17_an_unchecked_spell_is_pruned_when_the_deposit_leaves() {
     w.pass(&sweeper).await;
     assert!(!sweeper.has_sender_unchecked(&key));
 }
+
+// ------------------------------------------------------------- attestation
+
+use crate::attestation::{AttestationApi, AttestationError, MessagesAnswer, ReattestResponse};
+use crate::attestation_client::{AttestationHub, ManualClock};
+use crate::cctp_abi::{BurnMessageV2, MessageV2};
+use crate::fake_cctp::{IrisMode, IrisStub};
+
+/// An API in front of the stub that can spoil its answers.
+struct Spoiler {
+    inner: Arc<IrisStub>,
+    /// 0 passes the answers through, 1 makes them malformed, 2 changes the
+    /// burned amount inside a complete message.
+    spoil: std::sync::atomic::AtomicU8,
+}
+
+#[async_trait::async_trait]
+impl AttestationApi for Spoiler {
+    async fn messages(&self, d: u32, tx: B256) -> Result<MessagesAnswer, AttestationError> {
+        let a = self.inner.messages(d, tx).await?;
+        match self.spoil.load(std::sync::atomic::Ordering::SeqCst) {
+            1 => Err(AttestationError::Malformed("spoiled".into())),
+            2 => Ok(match a {
+                MessagesAnswer::Messages(mut list) => {
+                    for m in &mut list {
+                        if let Some(c) = &mut m.complete {
+                            let mut msg = MessageV2::decode(&c.message).unwrap();
+                            let mut body = BurnMessageV2::decode(&msg.body).unwrap();
+                            body.amount += U256::from(1u8);
+                            msg.body = alloy::primitives::Bytes::from(body.encode());
+                            c.message = alloy::primitives::Bytes::from(msg.encode());
+                        }
+                    }
+                    MessagesAnswer::Messages(list)
+                }
+                other => other,
+            }),
+            _ => Ok(a),
+        }
+    }
+
+    async fn reattest(&self, nonce: B256) -> Result<ReattestResponse, AttestationError> {
+        self.inner.reattest(nonce).await
+    }
+}
+
+const T0: u64 = 1_800_000_000;
+
+struct Attesting {
+    iris: Arc<IrisStub>,
+    spoiler: Arc<Spoiler>,
+    clock: Arc<ManualClock>,
+    sweeper: Sweeper,
+}
+
+impl World {
+    /// A burner whose attestation API is the stub, on a clock a test moves.
+    fn attesting(&self) -> Attesting {
+        let iris = IrisStub::new(self.src.clone(), self.dst.clone());
+        let spoiler = Arc::new(Spoiler {
+            inner: iris.clone(),
+            spoil: std::sync::atomic::AtomicU8::new(0),
+        });
+        let clock = ManualClock::new(T0);
+        let hub = AttestationHub::with_api(spoiler.clone(), clock.clone());
+        Attesting {
+            iris,
+            spoiler,
+            clock,
+            sweeper: self.burner().with_attestation(hub),
+        }
+    }
+
+    /// `n` parts of a deposit burned (the burns' acceptance is at `T0`).
+    async fn burn_parts(&self, sweeper: &Sweeper, user: &str, amount: u128, n: usize) -> String {
+        let key = self.deposit(user, 1, amount);
+        let owner = if user == "user_1" {
+            self.client
+        } else {
+            self.stranger
+        };
+        let messenger = self.messenger();
+        self.src
+            .lock()
+            .unwrap()
+            .set_allowance(owner, messenger, U256::MAX);
+        for _ in 0..n {
+            self.pass(sweeper).await; // a burn sent
+            self.mine();
+            self.bury();
+            self.pass(sweeper).await; // accepted (and the next sent)
+        }
+        let parts = self.parts(&key);
+        assert_eq!(parts.len(), n);
+        assert!(parts.iter().all(|p| p.state == PartState::Burned));
+        key
+    }
+}
+
+fn burn_tx_of(p: &crate::db::CctpPart) -> B256 {
+    B256::from_str(&p.burn.as_ref().unwrap().tx_hash).unwrap()
+}
+
+fn gets(iris: &IrisStub) -> usize {
+    iris.requests()
+        .iter()
+        .filter(|r| r.starts_with("GET"))
+        .count()
+}
+
+fn posts(iris: &IrisStub) -> usize {
+    iris.requests()
+        .iter()
+        .filter(|r| r.starts_with("POST"))
+        .count()
+}
+
+/// REQ-SW-18: no poll before 10 minutes after the burn was accepted, then one
+/// a minute.
+#[tokio::test]
+async fn req_sw_18_the_first_poll_is_ten_minutes_after_the_burn_then_every_minute() {
+    let w = World::new().await;
+    let a = w.attesting();
+    a.iris.set_mode(IrisMode::NotFound);
+    let key = w.burn_parts(&a.sweeper, "user_1", 5 * USDC, 1).await;
+    assert_eq!(w.parts(&key)[0].burn.as_ref().unwrap().accepted_at, T0);
+
+    for dt in [0u64, 1, 300, 599] {
+        a.clock.advance(dt.saturating_sub(a.clock_offset()));
+        w.pass(&a.sweeper).await;
+    }
+    assert_eq!(a.iris.requests().len(), 0, "nothing before 10 minutes");
+    a.clock.advance(1); // T0 + 600
+    w.pass(&a.sweeper).await;
+    assert_eq!(gets(&a.iris), 1);
+    w.pass(&a.sweeper).await; // the same minute
+    assert_eq!(gets(&a.iris), 1);
+    a.clock.advance(59);
+    w.pass(&a.sweeper).await;
+    assert_eq!(gets(&a.iris), 1);
+    a.clock.advance(1); // T0 + 660
+    w.pass(&a.sweeper).await;
+    assert_eq!(gets(&a.iris), 2);
+    a.clock.advance(60);
+    w.pass(&a.sweeper).await;
+    assert_eq!(gets(&a.iris), 3);
+    assert_eq!(w.parts(&key)[0].state, PartState::Burned);
+    // Every request is for the burn's transaction on the source domain.
+    let tx = burn_tx_of(&w.parts(&key)[0]);
+    assert!(a
+        .iris
+        .requests()
+        .iter()
+        .all(|r| r == &format!("GET /v2/messages/6?transactionHash={tx}")));
+}
+
+impl Attesting {
+    /// Seconds the clock is past `T0`.
+    fn clock_offset(&self) -> u64 {
+        crate::attestation_client::Clock::now(&*self.clock) - T0
+    }
+}
+
+/// REQ-SW-18: a 404, an empty list and `pending_confirmations` are pending;
+/// `complete` records the message, nonce, expiry and attestation, and the part
+/// is `attested`, and nothing more is asked of it.
+#[tokio::test]
+async fn req_sw_18_pending_answers_wait_and_complete_attests_the_part() {
+    let w = World::new().await;
+    let a = w.attesting();
+    let key = w.burn_parts(&a.sweeper, "user_1", 5 * USDC, 1).await;
+    a.clock.advance(600);
+    for mode in [
+        IrisMode::NotFound,
+        IrisMode::EmptyList,
+        IrisMode::PendingConfirmations,
+    ] {
+        a.iris.set_mode(mode);
+        w.pass(&a.sweeper).await;
+        assert_eq!(w.parts(&key)[0].state, PartState::Burned, "{mode:?}");
+        assert!(w.parts(&key)[0].attestation.is_none());
+        a.clock.advance(60);
+    }
+    a.iris.set_expiry_blocks(500);
+    a.iris.set_mode(IrisMode::Complete);
+    w.pass(&a.sweeper).await;
+    let part = &w.parts(&key)[0];
+    assert_eq!(part.state, PartState::Attested);
+    assert_eq!(part.reattestations, 0);
+    let (message, attestation, nonce, expiry) = a.iris.attested(burn_tx_of(part), 0).unwrap();
+    let rec = part.attestation.as_ref().unwrap();
+    assert_eq!(rec.message, message.to_string());
+    assert_eq!(rec.attestation, attestation.to_string());
+    assert_eq!(rec.nonce, nonce.to_string());
+    assert_eq!(rec.expiration_block, expiry);
+    assert_ne!(expiry, 0);
+    assert_eq!(
+        rec.message_hash,
+        alloy::primitives::keccak256(&message).to_string()
+    );
+    // The deposit stays `burned`: the mint is a later task.
+    assert_eq!(w.status(&key), "burned");
+
+    // Nothing more is asked while the expiry is far.
+    let before = a.iris.requests().len();
+    for _ in 0..5 {
+        a.clock.advance(60);
+        w.pass(&a.sweeper).await;
+    }
+    assert_eq!(a.iris.requests().len(), before);
+}
+
+/// REQ-SW-18: a 429 pauses every request to the API, of every part, for 5
+/// minutes; then they resume.
+#[tokio::test]
+async fn req_sw_18_a_429_pauses_every_part_for_five_minutes() {
+    let w = World::new().await;
+    let a = w.attesting();
+    let key = w.burn_parts(&a.sweeper, "user_1", 25 * USDC, 3).await;
+    a.iris.set_mode(IrisMode::RateLimited);
+    a.clock.advance(600);
+    w.pass(&a.sweeper).await;
+    assert_eq!(gets(&a.iris), 1, "the first 429 stops the others' requests");
+    for _ in 0..4 {
+        a.clock.advance(60); // up to 4 minutes after the 429
+        w.pass(&a.sweeper).await;
+    }
+    a.clock.advance(59); // 4:59
+    w.pass(&a.sweeper).await;
+    assert_eq!(gets(&a.iris), 1, "paused for the whole 5 minutes");
+    a.iris.set_mode(IrisMode::Complete);
+    a.clock.advance(1); // 5:00
+    w.pass(&a.sweeper).await;
+    let parts = w.parts(&key);
+    assert!(parts.iter().all(|p| p.state == PartState::Attested));
+    assert_eq!(gets(&a.iris), 4);
+}
+
+/// REQ-SW-18: a 5xx answer for one part is that part's to retry; it pauses
+/// nothing and the others are attested in the same pass.
+#[tokio::test]
+async fn req_sw_18_a_5xx_does_not_pause_the_other_parts() {
+    let w = World::new().await;
+    let a = w.attesting();
+    let key = w.burn_parts(&a.sweeper, "user_1", 25 * USDC, 3).await;
+    let first = burn_tx_of(&w.parts(&key)[0]);
+    a.iris.set_mode_for(first, IrisMode::ServerError);
+    a.clock.advance(600);
+    w.pass(&a.sweeper).await;
+    let states: Vec<PartState> = w.parts(&key).iter().map(|p| p.state).collect();
+    assert_eq!(
+        states,
+        vec![PartState::Burned, PartState::Attested, PartState::Attested]
+    );
+    assert_eq!(gets(&a.iris), 3);
+    // It is asked again a minute later, and attested once the API recovers.
+    a.clock.advance(60);
+    w.pass(&a.sweeper).await;
+    assert_eq!(gets(&a.iris), 4);
+    a.iris.set_mode_for(first, IrisMode::Complete);
+    a.clock.advance(60);
+    w.pass(&a.sweeper).await;
+    assert_eq!(w.parts(&key)[0].state, PartState::Attested);
+}
+
+/// REQ-SW-18, fail-safe: a malformed answer, or a complete message that is not
+/// the burn's own, is never recorded; the part is asked again later.
+#[tokio::test]
+async fn req_sw_18_a_malformed_or_foreign_answer_is_never_recorded() {
+    let w = World::new().await;
+    let a = w.attesting();
+    let log = LogBuf::default();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let key = w.burn_parts(&a.sweeper, "user_1", 5 * USDC, 1).await;
+    a.clock.advance(600);
+    for spoil in [1u8, 2] {
+        a.spoiler
+            .spoil
+            .store(spoil, std::sync::atomic::Ordering::SeqCst);
+        w.pass(&a.sweeper).await;
+        let p = &w.parts(&key)[0];
+        assert_eq!(p.state, PartState::Burned);
+        assert!(p.attestation.is_none());
+        a.clock.advance(5 * 60);
+    }
+    assert_eq!(gets(&a.iris), 2);
+    let text = log.text();
+    assert!(text.contains("malformed attestation answer"), "{text}");
+    assert!(text.contains("no usable attestation"), "{text}");
+    // The API recovers: the part is attested.
+    a.spoiler
+        .spoil
+        .store(0, std::sync::atomic::Ordering::SeqCst);
+    w.pass(&a.sweeper).await;
+    assert_eq!(w.parts(&key)[0].state, PartState::Attested);
+}
+
+/// Brings one part to `attested` with a message that expires 500 destination
+/// blocks after the destination head of that moment.
+async fn attested_with_expiry(w: &World, a: &Attesting) -> (String, u64) {
+    a.iris.set_expiry_blocks(500);
+    a.iris.set_reattest_renews_live(true);
+    let key = w.burn_parts(&a.sweeper, "user_1", 5 * USDC, 1).await;
+    a.clock.advance(600);
+    w.pass(&a.sweeper).await;
+    let part = &w.parts(&key)[0];
+    assert_eq!(part.state, PartState::Attested);
+    let expiry = part.attestation.as_ref().unwrap().expiration_block;
+    assert_ne!(expiry, 0);
+    (key, expiry)
+}
+
+/// REQ-SW-18: within 100 blocks of `expirationBlock`, before it has expired,
+/// the part is re-attested, and the new message and expiry are recorded as a
+/// re-attestation.
+#[tokio::test]
+async fn req_sw_18_a_message_near_its_expiry_is_re_attested_and_recorded() {
+    let w = World::new().await;
+    let a = w.attesting();
+    let (key, expiry) = attested_with_expiry(&w, &a).await;
+    let old = w.parts(&key)[0].attestation.clone().unwrap();
+    assert_eq!((gets(&a.iris), posts(&a.iris)), (1, 0));
+
+    // 101 blocks to go: not near.
+    let head = w.dst.lock().unwrap().head();
+    w.dst.lock().unwrap().advance(expiry - head - 101);
+    a.clock.advance(60);
+    w.pass(&a.sweeper).await;
+    assert_eq!(posts(&a.iris), 0);
+
+    // 100 blocks to go: near; the request is made before it expires.
+    w.dst.lock().unwrap().advance(1);
+    let head = w.dst.lock().unwrap().head();
+    assert_eq!(head + 100, expiry);
+    a.clock.advance(60);
+    w.pass(&a.sweeper).await;
+    assert_eq!(posts(&a.iris), 1);
+    assert_eq!(
+        w.parts(&key)[0].attestation.as_ref().unwrap(),
+        &old,
+        "recorded only once the new message is seen"
+    );
+    // The new message is read a minute later, not before.
+    w.pass(&a.sweeper).await;
+    assert_eq!(gets(&a.iris), 1);
+    a.clock.advance(60);
+    w.pass(&a.sweeper).await;
+    assert_eq!(gets(&a.iris), 2);
+    let part = &w.parts(&key)[0];
+    let new = part.attestation.as_ref().unwrap();
+    assert_eq!(part.state, PartState::Attested);
+    assert_eq!(part.reattestations, 1);
+    assert_eq!(new.nonce, old.nonce);
+    assert_eq!(new.expiration_block, head + 500);
+    assert_ne!(new.message, old.message);
+    assert_ne!(new.attestation, old.attestation);
+    let (message, _, _, stored_expiry) = a.iris.attested(burn_tx_of(part), 0).unwrap();
+    assert_eq!(new.message, message.to_string());
+    assert_eq!(new.expiration_block, stored_expiry);
+
+    // The new expiry is far: nothing more is asked.
+    for _ in 0..3 {
+        a.clock.advance(60);
+        w.pass(&a.sweeper).await;
+    }
+    assert_eq!((gets(&a.iris), posts(&a.iris)), (2, 1));
+}
+
+/// REQ-SW-18, unverified in plan.md: a refused re-attestation is logged, the
+/// part keeps its attestation, nothing crashes, and it is asked again only
+/// after 10 minutes.
+#[tokio::test]
+async fn req_sw_18_a_refused_re_attestation_is_logged_and_the_part_keeps_its_attestation() {
+    let w = World::new().await;
+    let a = w.attesting();
+    let log = LogBuf::default();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let (key, expiry) = attested_with_expiry(&w, &a).await;
+    let old = w.parts(&key)[0].attestation.clone().unwrap();
+    a.iris.set_reattest_supported(false);
+    let head = w.dst.lock().unwrap().head();
+    w.dst.lock().unwrap().advance(expiry - head);
+
+    w.pass(&a.sweeper).await;
+    assert_eq!(posts(&a.iris), 1);
+    assert!(log.text().contains("refused or failed"), "{}", log.text());
+    for _ in 0..9 {
+        a.clock.advance(60);
+        w.pass(&a.sweeper).await;
+    }
+    assert_eq!(posts(&a.iris), 1, "not again before 10 minutes");
+    a.clock.advance(60);
+    w.pass(&a.sweeper).await;
+    assert_eq!(posts(&a.iris), 2);
+    let part = &w.parts(&key)[0];
+    assert_eq!(part.state, PartState::Attested);
+    assert_eq!(part.attestation.as_ref().unwrap(), &old);
+    assert_eq!(part.reattestations, 0);
+    assert_eq!(gets(&a.iris), 1, "no message is read after a refusal");
+}
+
+/// REQ-SW-18: `expirationBlock` 0 never expires, so it is never re-attested,
+/// however far the destination goes.
+#[tokio::test]
+async fn req_sw_18_an_expiration_block_of_zero_is_never_re_attested() {
+    let w = World::new().await;
+    let a = w.attesting();
+    let key = w.burn_parts(&a.sweeper, "user_1", 5 * USDC, 1).await;
+    a.clock.advance(600);
+    w.pass(&a.sweeper).await;
+    let part = &w.parts(&key)[0];
+    assert_eq!(part.state, PartState::Attested);
+    assert_eq!(part.attestation.as_ref().unwrap().expiration_block, 0);
+    w.dst.lock().unwrap().advance(100_000);
+    for _ in 0..12 {
+        a.clock.advance(60);
+        w.pass(&a.sweeper).await;
+    }
+    assert_eq!((gets(&a.iris), posts(&a.iris)), (1, 0));
+}
+
+/// REQ-SW-18: a plain chain and a plain token do no attestation HTTP at all.
+#[tokio::test]
+async fn req_sw_18_a_plain_token_makes_no_attestation_request() {
+    let w = World::new().await;
+    let a = w.attesting();
+    let mut plain = w.config("\"hold\"");
+    for target in plain.token_targets.values_mut() {
+        target.kind = crate::config::TargetKind::Transfer;
+        target.address = Some(OTHERS_TARGET.to_string());
+        target.cctp = None;
+        target.per_transfer = false;
+        target.min = None;
+        target.max = None;
+    }
+    let iris = a.iris.clone();
+    let clock = a.clock.clone();
+    let hub = AttestationHub::with_api(a.spoiler.clone(), clock.clone());
+    let sweeper = w.sweeper(plain).with_attestation(hub);
+    let _key = w.deposit("user_1", 1, 5 * USDC);
+    for _ in 0..6 {
+        clock.advance(600);
+        w.pass(&sweeper).await;
+    }
+    assert!(iris.requests().is_empty());
+    assert_eq!(sweeper.parts_reads(), 0, "no part is even read");
+}

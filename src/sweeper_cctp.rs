@@ -23,7 +23,8 @@
 //! verdict is stored per deposit, and the first stored verdict stands.
 //!
 //! Left for later tasks:
-//! - T-005-07 to T-005-09: attestation, the mint and the relay.
+//! - T-005-08, T-005-09: the mint and the relay. Attestation (T-005-07) is
+//!   `sweeper_attest.rs`; a part stops at `attested`.
 //! - T-005-10: `deposit_swept` 1.1.0.
 
 use super::{get_token_balance, Outcome, Sweeper, NATIVE_TOKEN};
@@ -48,7 +49,7 @@ use alloy::transports::{BoxTransport, RpcError, TransportError};
 use anyhow::{anyhow, Result};
 use std::collections::HashSet;
 use std::str::FromStr;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
 /// `cctp_config` is raised when a spell starts or its reason changes, then
@@ -409,13 +410,6 @@ pub(crate) fn evaluate_burn_receipt(
     })
 }
 
-fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
 fn params_of(cctp: &CctpBurnTarget) -> CctpParams {
     CctpParams {
         token_messenger: cctp.token_messenger.to_string(),
@@ -458,7 +452,7 @@ impl Sweeper {
 
     /// Whether any deposit on this network can have parts: a token's target is
     /// `cctp_burn`, or this pass's read found a part.
-    fn network_may_have_parts(&self) -> bool {
+    pub(super) fn network_may_have_parts(&self) -> bool {
         self.chain
             .token_targets
             .values()
@@ -1243,7 +1237,7 @@ impl Sweeper {
             .collect())
     }
 
-    async fn destination_head(&self, destination: &str) -> Result<u64> {
+    pub(super) async fn destination_head(&self, destination: &str) -> Result<u64> {
         let provider = self
             .destinations
             .get(destination)
@@ -1505,7 +1499,7 @@ impl Sweeper {
                     return Ok(false);
                 }
                 let want = self.burn_expectations(intent, &part, address).await?;
-                match evaluate_burn_receipt(receipt, &want, now_unix()) {
+                match evaluate_burn_receipt(receipt, &want, self.now_secs()) {
                     BurnVerdict::Accepted(record) => {
                         let id = part.id;
                         let rec = record.clone();
@@ -1547,7 +1541,7 @@ impl Sweeper {
                                 .block_hash
                                 .map(|h| h.to_string())
                                 .unwrap_or_default(),
-                            accepted_at: now_unix(),
+                            accepted_at: self.now_secs(),
                             message: String::new(),
                         };
                         let id = part.id;

@@ -1,5 +1,6 @@
 // Library modules
 pub mod attestation;
+pub mod attestation_client;
 pub mod cctp;
 pub mod cctp_abi;
 pub mod cctp_routes;
@@ -402,6 +403,10 @@ impl HotWalletService {
             webhook_worker.run().await;
         });
 
+        // REQ-SW-18: one attestation hub for every network, so a 429 from the
+        // API pauses the requests of all of them (and no HTTP client is built
+        // until a part first needs one).
+        let attestation = attestation_client::AttestationHub::new();
         for ctx in &self.chains {
             for route in ctx.cfg.sweep_route_log_lines() {
                 tracing::info!("[{}] Sweep routing: {route}", ctx.cfg.name);
@@ -425,7 +430,8 @@ impl HotWalletService {
                 self.wallet.clone(),
                 ctx.provider.clone(),
                 Arc::clone(&ctx.faucet),
-            );
+            )
+            .with_attestation(Arc::clone(&attestation));
             // REQ-SW-16: a cctp_burn target's pre-burn reads and the head recorded
             // on each burn read its destination network.
             for target in ctx.cfg.token_targets.values() {
