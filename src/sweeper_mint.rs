@@ -49,10 +49,9 @@
 //! **The deposit.** A minted part is the record of its sweep: its transaction
 //! and coordinate are on the part, never a row of `sweeps`, so the amount is
 //! counted once (`remaining_owed`). When every part of a `burned` deposit is
-//! minted the deposit is settled by its mints, and that is logged; it stays
-//! `burned` here. Moving it to `swept` belongs with its `deposit_swept`
-//! (`REQ-WH-7`: the outbox row in the same transaction), which is contract
-//! 1.1.0 (`REQ-WH-12`, T-005-10), so no `deposit_swept` is sent for it here.
+//! minted, the same pass moves it to `swept` with its `deposit_swept` 1.1.0
+//! in one transaction (`REQ-WH-7`, `REQ-WH-12`; `sweeper_swept.rs`); nothing
+//! is sent from here.
 
 use super::Sweeper;
 use crate::cctp_abi::{
@@ -669,10 +668,9 @@ impl Sweeper {
         })
     }
 
-    /// Records a passed mint and moves the part to `minted`. When every part
-    /// of a `burned` deposit is minted, says so: the deposit is settled by its
-    /// mints, and stays `burned` until T-005-10 sends `deposit_swept` 1.1.0
-    /// and moves it to `swept` in one transaction.
+    /// Records a passed mint and moves the part to `minted`. A `burned`
+    /// deposit whose every part is then minted is swept later in the pass
+    /// (`settle_minted_deposits`).
     async fn record_mint(&self, part: &CctpPart, mint: MintRecord) -> Result<()> {
         let (id, m) = (part.id, mint.clone());
         let recorded = self
@@ -699,29 +697,6 @@ impl Sweeper {
             mint.log_index,
             mint.amount
         );
-        let (c, k) = (self.chain.name.clone(), part.deposit_key.clone());
-        let (parts, status) = self
-            .db
-            .blocking(move |db| {
-                Ok((
-                    db.cctp_parts_for_deposit(&c, &k)?,
-                    db.get_erc20_deposit_status(&c, &k)?,
-                ))
-            })
-            .await?;
-        let live: Vec<&CctpPart> = parts
-            .iter()
-            .filter(|p| p.state != PartState::Abandoned)
-            .collect();
-        if status.as_deref() == Some("burned") && live.iter().all(|p| p.state == PartState::Minted)
-        {
-            info!(
-                "[{}] deposit {} has every part minted ({} part(s)); it is settled by its mints and waits for deposit_swept 1.1.0 (T-005-10)",
-                self.chain.name,
-                part.deposit_key,
-                live.len()
-            );
-        }
         Ok(())
     }
 }

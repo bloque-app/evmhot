@@ -6,6 +6,8 @@ mod cctp_leg;
 mod mint_leg;
 #[path = "sweeper_relay.rs"]
 mod relay_leg;
+#[path = "sweeper_swept.rs"]
+mod swept_leg;
 
 pub use relay_leg::{check_relayer_mnemonics, relay_destinations, Relayer};
 
@@ -362,6 +364,14 @@ impl Sweeper {
         if let Err(e) = self.find_mints().await {
             warn!("[{}] mint lookup pass failed: {:?}", self.chain.name, e);
         }
+        // REQ-WH-12: a burned deposit whose every part is now minted is swept,
+        // with its deposit_swept 1.1.0, in one transaction (REQ-WH-7).
+        if let Err(e) = self.settle_minted_deposits().await {
+            warn!(
+                "[{}] settling minted deposits failed: {:?}",
+                self.chain.name, e
+            );
+        }
         // REQ-SW-18: on a `cctp_burn` destination, the relayer relays the
         // attested parts nobody has relayed; nothing on any other network.
         if let Err(e) = self.relay_parts().await {
@@ -477,8 +487,8 @@ impl Sweeper {
             };
             if route == Some(Route::CctpBurn) && self.mark_burned_if_covered(&deposit).await? {
                 // Amendment 0008 A2: nothing left to burn and its parts in
-                // flight: `burned`. It leaves the plan, and no `deposit_swept` is
-                // sent until every part's mint passes (T-005-07 to T-005-10).
+                // flight: `burned`. It leaves the plan; its `deposit_swept`
+                // 1.1.0 is sent once every part's mint passes (REQ-WH-12).
                 continue;
             }
             if route != Some(Route::CctpBurn)
@@ -2074,17 +2084,7 @@ impl Sweeper {
                 .blocking(move |db| db.get_webhook_url(&reg_id))
                 .await?
         };
-        let token_decimals = {
-            let chain_name = self.chain.name.clone();
-            let token_address = first.token_address.clone();
-            let stored = self
-                .db
-                .blocking(move |db| db.get_token_metadata(&chain_name, &token_address))
-                .await?
-                .map(|(_, decimals, _)| decimals);
-            // The monitor reports an unreadable token as 18 decimals.
-            stored.or((first.token_symbol == "UNKNOWN").then_some(18))
-        };
+        let token_decimals = self.token_decimals(first).await?;
 
         let mut settlements = Vec::with_capacity(group.len());
         for deposit in group {
@@ -2172,7 +2172,22 @@ impl Sweeper {
         Ok(())
     }
 
-    /// `deposit_swept` for a token deposit (REQ-WH-3, REQ-WH-4, REQ-WH-9).
+    /// A token's decimals for `deposit_swept`, when known.
+    async fn token_decimals(&self, deposit: &Erc20Deposit) -> Result<Option<u8>> {
+        let chain_name = self.chain.name.clone();
+        let token_address = deposit.token_address.clone();
+        let stored = self
+            .db
+            .blocking(move |db| db.get_token_metadata(&chain_name, &token_address))
+            .await?
+            .map(|(_, decimals, _)| decimals);
+        // The monitor reports an unreadable token as 18 decimals.
+        Ok(stored.or((deposit.token_symbol == "UNKNOWN").then_some(18)))
+    }
+
+    /// `deposit_swept` for a token deposit (REQ-WH-3, REQ-WH-4, REQ-WH-9):
+    /// contract 1.0.0, unchanged by 1.1.0 for every deposit swept by a
+    /// transfer. A `cctp_burn` deposit's is `cctp_swept_payload`.
     pub(crate) fn erc20_swept_payload(
         &self,
         id: &str,
@@ -2194,6 +2209,28 @@ impl Sweeper {
                 })
             })
             .collect();
+        self.token_swept_payload(
+            id,
+            account_id,
+            deposit,
+            token_decimals,
+            &sweeps[0].sweep_tx_hash,
+            entries,
+        )
+    }
+
+    /// The token `deposit_swept` body around its `sweeps[]`: the deposit on
+    /// its own network, and the top-level `sweep_tx_hash`, the first part's
+    /// sweep transaction on that network (REQ-WH-4).
+    fn token_swept_payload(
+        &self,
+        id: &str,
+        account_id: &str,
+        deposit: &Erc20Deposit,
+        token_decimals: Option<u8>,
+        sweep_tx_hash: &str,
+        entries: Vec<serde_json::Value>,
+    ) -> serde_json::Value {
         let mut payload = serde_json::json!({
             "id": id,
             "chain": self.chain.name,
@@ -2207,7 +2244,7 @@ impl Sweeper {
             "token_type": "erc20",
             "token_symbol": deposit.token_symbol,
             "token_address": deposit.token_address,
-            "sweep_tx_hash": sweeps[0].sweep_tx_hash,
+            "sweep_tx_hash": sweep_tx_hash,
             "sweeps": entries,
         });
         if let Some(decimals) = token_decimals {

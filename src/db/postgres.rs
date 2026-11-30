@@ -552,6 +552,7 @@ impl PostgresBackend {
     pub fn mark_erc20_deposit_swept(&self, chain: &str, local_key: &str) -> Result<()> {
         let (tx_hash, log_index) = parse_local_key(local_key)?;
         let mut guard = self.conn()?;
+        refuse_burned_deposit(guard.client(), chain, &tx_hash, log_index)?;
         guard.client().execute(
             "UPDATE erc20_deposits SET status = 'swept'
              WHERE chain = $1 AND tx_hash = $2 AND log_index = $3",
@@ -959,6 +960,7 @@ impl PostgresBackend {
         let mut enqueued = 0;
         for settlement in settlements {
             let (tx_hash, log_index) = parse_local_key(&settlement.key)?;
+            refuse_burned_deposit(&mut tx, chain, &tx_hash, log_index)?;
             tx.execute(
                 "UPDATE erc20_deposits SET status = 'swept'
                  WHERE chain = $1 AND tx_hash = $2 AND log_index = $3",
@@ -1486,6 +1488,7 @@ impl PostgresBackend {
         let mut enqueued = 0;
         for settlement in settlements {
             let (tx_hash, log_index) = parse_local_key(&settlement.key)?;
+            refuse_burned_deposit(&mut tx, chain, &tx_hash, log_index)?;
             tx.execute(
                 "UPDATE erc20_deposits SET status = 'swept'
                  WHERE chain = $1 AND tx_hash = $2 AND log_index = $3",
@@ -1564,6 +1567,76 @@ impl PostgresBackend {
             &[&chain, &tx_hash, &log_index, &local_key],
         )?;
         Ok(n == 1)
+    }
+
+    pub fn get_burned_erc20_deposits(&self, chain: &str) -> Result<Vec<Erc20Deposit>> {
+        let mut guard = self.conn()?;
+        let rows = guard.client().query(
+            "SELECT tx_hash, log_index, account_id, amount, token_address, token_symbol, from_address
+             FROM erc20_deposits WHERE chain = $1 AND status = 'burned'
+             ORDER BY seq",
+            &[&chain],
+        )?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let tx_hash: String = row.get(0);
+                let log_index: i64 = row.get(1);
+                Erc20Deposit {
+                    key: format!("{tx_hash}:{log_index}"),
+                    account_id: row.get(2),
+                    amount: row.get(3),
+                    token_address: row.get(4),
+                    token_symbol: row.get(5),
+                    from_address: row.get(6),
+                }
+            })
+            .collect())
+    }
+
+    pub fn settle_minted_cctp_deposit(
+        &self,
+        chain: &str,
+        settlement: &Erc20Settlement,
+        minted_parts: u64,
+    ) -> Result<Option<usize>> {
+        if minted_parts == 0 {
+            return Ok(None);
+        }
+        let (tx_hash, log_index) = parse_local_key(&settlement.key)?;
+        let minted_parts = minted_parts as i64;
+        let mut guard = self.conn()?;
+        let mut tx = guard.client().transaction()?;
+        let n = tx.execute(
+            "UPDATE erc20_deposits SET status = 'swept'
+             WHERE chain = $1 AND tx_hash = $2 AND log_index = $3
+               AND status = 'burned'
+               AND (SELECT COUNT(*) FROM cctp_parts p
+                    WHERE p.chain = $1 AND p.deposit_key = $4
+                      AND p.state = 'minted') = $5
+               AND NOT EXISTS (SELECT 1 FROM cctp_parts p
+                               WHERE p.chain = $1 AND p.deposit_key = $4
+                                 AND p.state NOT IN ('minted', 'abandoned'))
+               AND NOT EXISTS (SELECT 1 FROM sweeps s
+                               WHERE s.chain = $1 AND s.tx_hash = $2
+                                 AND s.log_index = $3)",
+            &[&chain, &tx_hash, &log_index, &settlement.key, &minted_parts],
+        )?;
+        if n != 1 {
+            tx.rollback()?;
+            return Ok(None);
+        }
+        let mut enqueued = 0;
+        for entry in [&settlement.outbox, &settlement.notify]
+            .into_iter()
+            .flatten()
+        {
+            if upsert_outbox(&mut tx, entry)? {
+                enqueued += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(Some(enqueued))
     }
 
     pub fn get_deposit_from_address(&self, chain: &str, tx_hash: &str) -> Result<Option<String>> {
@@ -1740,6 +1813,31 @@ impl PostgresBackend {
         )?;
         Ok(changes == 1)
     }
+}
+
+/// A `burned` deposit (amendment 0008 A2) is settled only by its mints, with
+/// its `deposit_swept` 1.1.0 (`settle_minted_cctp_deposit`, `REQ-WH-12`): a
+/// transfer path that would mark it swept, and queue a 1.0.0 body for it, is
+/// refused, and its transaction rolled back.
+fn refuse_burned_deposit(
+    client: &mut impl postgres::GenericClient,
+    chain: &str,
+    tx_hash: &str,
+    log_index: i64,
+) -> Result<()> {
+    let status: Option<String> = client
+        .query_opt(
+            "SELECT status FROM erc20_deposits
+             WHERE chain = $1 AND tx_hash = $2 AND log_index = $3",
+            &[&chain, &tx_hash, &log_index],
+        )?
+        .map(|r| r.get(0));
+    if status.as_deref() == Some("burned") {
+        return Err(anyhow!(
+            "deposit {tx_hash}:{log_index} on {chain} is burned: only its mints settle it"
+        ));
+    }
+    Ok(())
 }
 
 /// Inserts or refreshes a pending outbox row inside `tx`. Returns true when

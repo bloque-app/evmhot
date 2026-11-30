@@ -1955,6 +1955,11 @@ struct Attesting {
 impl World {
     /// A burner whose attestation API is the stub, on a clock a test moves.
     fn attesting(&self) -> Attesting {
+        self.attesting_with(self.config("\"hold\""))
+    }
+
+    /// The same, on a given configuration of the source network.
+    fn attesting_with(&self, chain: ChainConfig) -> Attesting {
         let iris = IrisStub::new(self.src.clone(), self.dst.clone());
         let spoiler = Arc::new(Spoiler {
             inner: iris.clone(),
@@ -1969,7 +1974,7 @@ impl World {
             iris,
             spoiler,
             clock,
-            sweeper: self.burner().with_attestation(hub),
+            sweeper: self.sweeper(chain).with_attestation(hub),
         }
     }
 
@@ -2700,9 +2705,10 @@ async fn req_sw_18_a_mint_the_api_reports_is_checked_first_and_recorded() {
         0,
         "the reported mint came first"
     );
-    // A burned deposit with every part minted stays burned: no deposit_swept.
-    assert_eq!(w.status(&key), "burned");
-    assert!(!w.swept_webhook(&key));
+    // Its only part minted, the deposit is swept with its deposit_swept
+    // (REQ-WH-12; the body is checked in the T-005-10 tests).
+    assert_eq!(w.status(&key), "swept");
+    assert!(w.swept_webhook(&key));
 }
 
 /// REQ-SW-18 (finding it, second way): with no reported mint, `usedNonces`
@@ -3060,32 +3066,6 @@ async fn req_sw_16_a_split_deposit_minted_in_full_is_counted_once() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("counted twice"), "{err}");
-}
-
-/// REQ-WH-12, REQ-WH-11 (gated on 1.1.0, T-005-10): a burned deposit whose
-/// every part is minted is not moved to `swept` and no `deposit_swept` is
-/// queued for it, to its registration's URL or a notify URL.
-#[tokio::test]
-async fn req_wh_12_no_deposit_swept_is_sent_for_a_cctp_deposit() {
-    let w = World::new().await;
-    let a = w.attesting();
-    let key = w.attested_parts(&a, 15 * USDC, 2).await;
-    let parts = w.parts(&key);
-    w.relay_by_other(&[attested_of(&parts[0]), attested_of(&parts[1])]);
-    w.bury_dst();
-    for _ in 0..5 {
-        w.pass(&a.sweeper).await;
-        a.clock.advance(60);
-    }
-    assert!(w.parts(&key).iter().all(|p| p.state == PartState::Minted));
-    assert_eq!(w.status(&key), "burned");
-    assert!(!w.swept_webhook(&key));
-    assert!(w
-        .db
-        .get_webhook_delivery(&format!("{CHAIN}:{key}"), crate::sweeper::NOTIFY_EVENT_KEY)
-        .unwrap()
-        .is_none());
-    assert!(!w.detected().contains(&key));
 }
 
 /// REQ-SW-18: a mint short of the burn by the fee executed passes when the fee
@@ -3480,6 +3460,449 @@ async fn req_sw_18_the_mint_check_refuses_every_mismatch() {
             other => panic!("{name}: {other:?}"),
         }
     }
+}
+
+// ------------------------------------------------------------- deposit_swept 1.1.0
+
+use crate::sweep_tests::{assert_valid, contract_validator};
+use crate::sweeper::NOTIFY_EVENT_KEY;
+use serde_json::Value;
+use std::collections::BTreeSet;
+use wiremock::matchers::method;
+use wiremock::{Mock, ResponseTemplate};
+
+const NOTIFY_ENV: &str = "EVMHOT_TEST_NOTIFY_TOKEN";
+
+/// The `cctp_burn` target with a notify URL (`REQ-WH-10`).
+fn with_notify(mut chain: ChainConfig, url: &str) -> ChainConfig {
+    for t in chain.token_targets.values_mut() {
+        t.notify_url = Some(url.to_string());
+        t.notify_token_env = Some(NOTIFY_ENV.into());
+    }
+    chain
+}
+
+fn keys_of(v: &Value) -> BTreeSet<String> {
+    v.as_object().unwrap().keys().cloned().collect()
+}
+
+fn cctp_fixture() -> Value {
+    serde_json::from_str(include_str!(
+        "../contracts/deposit_swept/fixtures/base-usdc-cctp.json"
+    ))
+    .unwrap()
+}
+
+async fn ok_endpoint() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    server
+}
+
+impl World {
+    fn swept_body(&self, key: &str) -> Value {
+        let row = self
+            .db
+            .get_webhook_delivery(&format!("{CHAIN}:{key}"), "deposit_swept")
+            .unwrap()
+            .expect("a deposit_swept row");
+        serde_json::from_str(&row.payload).unwrap()
+    }
+
+    /// Writes straight to the store's file, for states no path makes.
+    fn raw_sql(&self, sql: &str) {
+        let conn = rusqlite::Connection::open(self._db_file.path()).unwrap();
+        conn.execute_batch(sql).unwrap();
+    }
+}
+
+/// REQ-WH-12, REQ-WH-4, REQ-WH-7, REQ-WH-10, REQ-WH-11 (contract 1.1.0): a
+/// single-part deposit whose mint passes is `swept`, with exactly one
+/// `deposit_swept` row for its registration and one for the target's notify
+/// URL, the same body, valid against the published schema and shaped as the
+/// published fixture: the top-level fields are the deposit on Base, the
+/// top-level `sweep_tx_hash` is the burn, and the entry is the mint on Polygon.
+#[tokio::test]
+async fn req_wh_12_a_minted_deposit_is_swept_with_deposit_swept_1_1_0() {
+    let w = World::new().await;
+    let swap = ok_endpoint().await;
+    let a = w.attesting_with(with_notify(w.config("\"hold\""), &swap.uri()));
+    let token = w.token().to_string();
+    w.db.store_token_metadata(CHAIN, &token, "USDC", 6, "USD Coin")
+        .unwrap();
+    let key = w.attested_parts(&a, 5 * USDC, 1).await;
+    let mint = w.relay_by_other(&[attested_of(&w.parts(&key)[0])]);
+    w.bury_dst();
+    w.pass(&a.sweeper).await;
+
+    assert_eq!(w.status(&key), "swept");
+    let id = format!("{CHAIN}:{key}");
+    let reg =
+        w.db.get_webhook_delivery(&id, "deposit_swept")
+            .unwrap()
+            .unwrap();
+    let note =
+        w.db.get_webhook_delivery(&id, NOTIFY_EVENT_KEY)
+            .unwrap()
+            .unwrap();
+    assert_eq!(reg.webhook_url, CLIENT);
+    assert_eq!(note.webhook_url, swap.uri());
+    assert_eq!(reg.payload, note.payload, "the same body");
+
+    let body: Value = serde_json::from_str(&reg.payload).unwrap();
+    assert_valid(&contract_validator(), &body, "a cctp_burn deposit_swept");
+    let fixture = cctp_fixture();
+    assert_eq!(keys_of(&body), keys_of(&fixture), "top-level fields");
+    assert_eq!(body["sweeps"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        keys_of(&body["sweeps"][0]),
+        keys_of(&fixture["sweeps"][0]),
+        "entry fields"
+    );
+
+    let part = w.parts(&key)[0].clone();
+    let burn = part.burn.as_ref().unwrap();
+    let m = part.mint.as_ref().unwrap();
+    // The deposit on its own network.
+    assert_eq!(body["id"], id.as_str());
+    assert_eq!(body["chain"], "base");
+    assert_eq!(body["chain_id"], 8453);
+    assert_eq!(body["event"], "deposit_swept");
+    assert_eq!(body["account_id"], w.client.to_string());
+    assert_eq!(body["registration_id"], "user_1");
+    assert_eq!(body["original_tx_hash"], key.split(':').next().unwrap());
+    assert_eq!(body["from_address"], SENDER);
+    assert_eq!(body["amount"], (5 * USDC).to_string());
+    assert_eq!(body["token_type"], "erc20");
+    assert_eq!(body["token_symbol"], "USDC");
+    assert_eq!(body["token_address"], token.as_str());
+    assert_eq!(body["token_decimals"], 6);
+    // REQ-WH-4: the top-level hash is the first part's burn, on Base.
+    assert_eq!(body["sweep_tx_hash"], burn.tx_hash.as_str());
+    assert_ne!(body["sweep_tx_hash"], mint.to_string().as_str());
+    // The entry is the mint on Polygon.
+    let e = &body["sweeps"][0];
+    assert_eq!(e["sweep_network"], "polygon");
+    assert_eq!(e["burn_tx_hash"], burn.tx_hash.as_str());
+    assert_eq!(e["sweep_tx_hash"], mint.to_string().as_str());
+    assert_eq!(e["sweep_tx_hash"], m.tx_hash.as_str());
+    assert_eq!(e["sweep_block_number"], m.block_number);
+    assert_eq!(e["sweep_block_hash"], m.block_hash.as_str());
+    assert_eq!(e["sweep_log_index"], m.log_index);
+    assert_eq!(e["sweep_amount"], (5 * USDC).to_string());
+    assert_eq!(
+        e["sweep_target"].as_str().unwrap().to_lowercase(),
+        w.recipient.to_string().to_lowercase(),
+        "the mint recipient"
+    );
+
+    // The notify URL receives that body, with its own token.
+    let deliverer = crate::webhook::WebhookDeliverer::new_for_test(
+        w.db.clone(),
+        Some("registration-token".into()),
+        3,
+        0,
+        30,
+        50,
+        30,
+    )
+    .unwrap()
+    .with_notify_tokens(&[(&swap.uri(), "notify-token")]);
+    deliverer
+        .attempt_stored(&id, NOTIFY_EVENT_KEY)
+        .await
+        .unwrap();
+    let reqs = swap.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&reqs[0].body).unwrap(),
+        body
+    );
+    assert_eq!(
+        reqs[0]
+            .headers
+            .get(&"authorization".parse().unwrap())
+            .map(|v| v.as_str().to_string())
+            .as_deref(),
+        Some("Bearer notify-token")
+    );
+}
+
+/// REQ-WH-4, REQ-WH-12: a deposit split in three parts, minted in reverse order,
+/// is swept only once the last mint passes; `sweeps[]` has one entry per part in
+/// part order, each that part's burn and mint, and the top-level `sweep_tx_hash`
+/// is the first part's burn.
+#[tokio::test]
+async fn req_wh_4_a_split_deposit_reports_each_mint_in_part_order() {
+    let w = World::new().await;
+    let a = w.attesting();
+    let key = w.attested_parts(&a, 25 * USDC, 3).await;
+    let attested = w.parts(&key);
+    for (n, p) in attested.iter().rev().enumerate() {
+        w.relay_by_other(&[attested_of(p)]);
+        w.bury_dst();
+        w.pass(&a.sweeper).await;
+        if n < 2 {
+            assert_eq!(w.status(&key), "burned", "not before every mint");
+            assert!(!w.swept_webhook(&key));
+        }
+    }
+    assert_eq!(w.status(&key), "swept");
+    let body = w.swept_body(&key);
+    assert_valid(
+        &contract_validator(),
+        &body,
+        "a split cctp_burn deposit_swept",
+    );
+    let parts = w.parts(&key);
+    let entries = body["sweeps"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    let mut total = U256::ZERO;
+    for (part, e) in parts.iter().zip(entries) {
+        let m = part.mint.as_ref().unwrap();
+        assert_eq!(
+            e["burn_tx_hash"],
+            part.burn.as_ref().unwrap().tx_hash.as_str()
+        );
+        assert_eq!(e["sweep_tx_hash"], m.tx_hash.as_str());
+        assert_eq!(e["sweep_log_index"], m.log_index);
+        assert_eq!(e["sweep_network"], "polygon");
+        total += U256::from_str(e["sweep_amount"].as_str().unwrap()).unwrap();
+    }
+    assert_eq!(total, U256::from(25 * USDC));
+    // Minted in reverse: the entries follow the parts, not the mints.
+    assert!(entries[0]["sweep_block_number"].as_u64() > entries[2]["sweep_block_number"].as_u64());
+    assert_eq!(
+        body["sweep_tx_hash"],
+        parts[0].burn.as_ref().unwrap().tx_hash.as_str()
+    );
+    // No notify URL on this target: no notify row.
+    assert!(w
+        .db
+        .get_webhook_delivery(&format!("{CHAIN}:{key}"), NOTIFY_EVENT_KEY)
+        .unwrap()
+        .is_none());
+}
+
+/// REQ-SW-16, INV-5: a `landed` part blocks the sweep. Such a deposit is never
+/// `burned`; forced there, it is still not swept and nothing is queued.
+#[tokio::test]
+async fn req_wh_12_a_landed_part_blocks_the_sweep() {
+    let w = World::new().await;
+    let key = w.deposit("user_1", 1, 15 * USDC);
+    let token = w.token().to_string();
+    w.db.fix_deposit_route(
+        CHAIN,
+        &key,
+        &token,
+        &crate::db::DepositRoute::cctp_burn("{}"),
+    )
+    .unwrap();
+    let dst = w.dst.lock().unwrap().dep.clone();
+    let params = crate::db::CctpParams {
+        token_messenger: w.messenger().to_string(),
+        message_transmitter: dst.transmitter.to_string(),
+        destination: "polygon".into(),
+        destination_token: dst.token.to_string(),
+        mint_recipient: w.recipient.to_string(),
+        source_domain: 6,
+        destination_domain: 7,
+        attestation_url: "https://attestation.example.invalid".into(),
+        min_finality_threshold: 2000,
+        max_fee: "0".into(),
+    };
+    let mut ids = Vec::new();
+    for i in 0..2u64 {
+        let intent =
+            w.db.create_sweep_intent(&crate::db::NewSweepIntent {
+                chain: CHAIN.into(),
+                account_id: "user_1".into(),
+                address: w.client.to_string(),
+                token_address: token.clone(),
+                group_key: format!("landed-{i}"),
+                keys: vec![key.clone()],
+                part_index: i,
+                amount: (15 * USDC / 2).to_string(),
+                target: w.minter().to_string(),
+            })
+            .unwrap();
+        w.db.finish_sweep_intent(intent, "succeeded").unwrap();
+        ids.push(
+            w.db.create_cctp_part(&crate::db::NewCctpPart {
+                chain: CHAIN.into(),
+                deposit_key: key.clone(),
+                part_index: i,
+                amount: (15 * USDC / 2).to_string(),
+                burn_intent_id: intent,
+                dest_head: 0,
+                params: params.clone(),
+            })
+            .unwrap(),
+        );
+    }
+    let burn = |n: u64| crate::db::BurnRecord {
+        tx_hash: hash32(0xb000 + n),
+        block_number: 1,
+        block_hash: hash32(0xb100 + n),
+        accepted_at: T0,
+        message: "0x".into(),
+    };
+    assert!(w.db.mark_cctp_part_burned(ids[0], &burn(0)).unwrap());
+    assert!(w
+        .db
+        .record_cctp_attestation(
+            ids[0],
+            &crate::db::AttestationRecord {
+                message: "0x01".into(),
+                message_hash: hash32(0xa0),
+                nonce: hash32(0xa1),
+                expiration_block: 0,
+                attestation: "0x02".into(),
+            },
+        )
+        .unwrap());
+    assert!(w
+        .db
+        .record_cctp_mint(
+            ids[0],
+            &crate::db::MintRecord {
+                tx_hash: hash32(0xc0),
+                block_number: 9,
+                block_hash: hash32(0xc1),
+                log_index: 2,
+                amount: (15 * USDC / 2).to_string(),
+            },
+        )
+        .unwrap());
+    assert!(w.db.mark_cctp_part_landed(ids[1], &burn(1)).unwrap());
+
+    assert!(!w.db.mark_erc20_deposit_burned(CHAIN, &key).unwrap());
+    let (tx, idx) = key.split_once(':').unwrap();
+    w.raw_sql(&format!(
+        "UPDATE erc20_deposits SET status = 'burned' WHERE tx_hash = '{tx}' AND log_index = {idx}"
+    ));
+    assert_eq!(w.status(&key), "burned");
+
+    let sweeper = w.burner();
+    assert!(!sweeper
+        .settle_minted_deposit(&deposit_of(&w, &key, 15 * USDC))
+        .await
+        .unwrap());
+    for _ in 0..3 {
+        w.pass(&sweeper).await;
+    }
+    assert_eq!(w.status(&key), "burned");
+    assert!(!w.swept_webhook(&key));
+}
+
+/// REQ-WH-7, REQ-WH-6: the sweep and its rows happen once. Later passes, and a
+/// new sweeper over the same store (a restart), neither settle the deposit
+/// again nor rewrite its pending rows.
+#[tokio::test]
+async fn req_wh_7_a_minted_deposit_is_swept_once_across_passes_and_restarts() {
+    let w = World::new().await;
+    let swap = ok_endpoint().await;
+    let chain = with_notify(w.config("\"hold\""), &swap.uri());
+    let a = w.attesting_with(chain.clone());
+    let key = w.attested_parts(&a, 5 * USDC, 1).await;
+    w.relay_by_other(&[attested_of(&w.parts(&key)[0])]);
+    w.bury_dst();
+    w.pass(&a.sweeper).await;
+    assert_eq!(w.status(&key), "swept");
+
+    // A rewrite of either pending row would replace this payload.
+    w.raw_sql("UPDATE webhook_deliveries SET payload = '\"sentinel\"'");
+    for _ in 0..3 {
+        w.pass(&a.sweeper).await;
+        a.clock.advance(60);
+    }
+    let restarted = w.attesting_with(chain);
+    for _ in 0..3 {
+        w.pass(&restarted.sweeper).await;
+    }
+    assert!(!restarted
+        .sweeper
+        .settle_minted_deposit(&deposit_of(&w, &key, 5 * USDC))
+        .await
+        .unwrap());
+    let id = format!("{CHAIN}:{key}");
+    for event in ["deposit_swept", NOTIFY_EVENT_KEY] {
+        let row = w.db.get_webhook_delivery(&id, event).unwrap().unwrap();
+        assert_eq!(row.payload, "\"sentinel\"", "{event} written once");
+        assert_eq!(row.status, "pending");
+    }
+    assert_eq!(w.status(&key), "swept");
+}
+
+/// REQ-WH-5: a cctp deposit's `deposit_swept` that failed delivery is put back
+/// by the operator's retry (`POST /admin/retry_webhooks`) and delivered again.
+#[tokio::test]
+async fn req_wh_5_a_failed_cctp_deposit_swept_is_retried() {
+    let w = World::new().await;
+    let a = w.attesting();
+    let key = w.attested_parts(&a, 5 * USDC, 1).await;
+    w.relay_by_other(&[attested_of(&w.parts(&key)[0])]);
+    w.bury_dst();
+    w.pass(&a.sweeper).await;
+    let id = format!("{CHAIN}:{key}");
+    let before =
+        w.db.get_webhook_delivery(&id, "deposit_swept")
+            .unwrap()
+            .unwrap();
+
+    // The client's URL does not resolve: one attempt allowed, so it fails.
+    let deliverer =
+        crate::webhook::WebhookDeliverer::new_for_test(w.db.clone(), None, 1, 0, 30, 50, 30)
+            .unwrap();
+    deliverer
+        .attempt_stored(&id, "deposit_swept")
+        .await
+        .unwrap();
+    let failed =
+        w.db.get_webhook_delivery(&id, "deposit_swept")
+            .unwrap()
+            .unwrap();
+    assert_eq!(failed.status, "failed");
+
+    assert!(w.db.retry_webhook_delivery(&id, "deposit_swept").unwrap());
+    let retried =
+        w.db.get_webhook_delivery(&id, "deposit_swept")
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        (retried.status.as_str(), retried.attempt_count),
+        ("pending", 0)
+    );
+    assert_eq!(retried.payload, before.payload, "the same 1.1.0 body");
+    // Pointed at a live endpoint, the retried row is delivered.
+    let client = ok_endpoint().await;
+    w.raw_sql(&format!(
+        "UPDATE webhook_deliveries SET webhook_url = '{}'",
+        client.uri()
+    ));
+    assert_eq!(deliverer.process_pending_batch().await.unwrap(), 1);
+    let done =
+        w.db.get_webhook_delivery(&id, "deposit_swept")
+            .unwrap()
+            .unwrap();
+    assert_eq!(done.status, "delivered");
+    let reqs = client.received_requests().await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&reqs[0].body).unwrap(),
+        serde_json::from_str::<Value>(&before.payload).unwrap()
+    );
+    // Delivered stays delivered: the deposit is not settled again.
+    w.pass(&a.sweeper).await;
+    assert_eq!(
+        w.db.get_webhook_delivery(&id, "deposit_swept")
+            .unwrap()
+            .unwrap()
+            .status,
+        "delivered"
+    );
 }
 
 /// F-005 T-005-09: the relayer, on the destination.

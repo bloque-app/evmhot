@@ -648,6 +648,7 @@ impl Db {
 
     /// Marks token deposits swept and enqueues their `deposit_swept` rows in
     /// one transaction (REQ-WH-7). Returns how many outbox rows were written.
+    /// A `burned` deposit is refused (only `settle_minted_cctp_deposit` settles one).
     pub fn complete_erc20_sweep(
         &self,
         chain: &str,
@@ -1178,7 +1179,7 @@ impl Db {
     /// One transaction: the intent becomes `succeeded`, its sweep is recorded
     /// against its deposits, and (for the last part) the deposits are marked
     /// swept with their `deposit_swept` outbox rows (REQ-WH-7). Returns how
-    /// many outbox rows were written.
+    /// many outbox rows were written. A `burned` settlement is refused.
     pub fn settle_sweep_intent(
         &self,
         chain: &str,
@@ -1225,6 +1226,35 @@ impl Db {
         match self.inner.as_ref() {
             DbInner::Sqlite(s) => s.mark_erc20_deposit_burned(chain, local_key),
             DbInner::Postgres(p) => p.mark_erc20_deposit_burned(chain, local_key),
+        }
+    }
+
+    /// Token deposits in `burned` (amendment 0008 A2), oldest first.
+    pub fn get_burned_erc20_deposits(&self, chain: &str) -> Result<Vec<Erc20Deposit>> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.get_burned_erc20_deposits(chain),
+            DbInner::Postgres(p) => p.get_burned_erc20_deposits(chain),
+        }
+    }
+
+    /// `burned` -> `swept` (`REQ-SW-16`, `REQ-WH-12`): a `cctp_burn` deposit
+    /// whose every part not abandoned is minted, with its `deposit_swept`
+    /// 1.1.0 outbox rows (registration webhook and notify URL) in the same
+    /// transaction (`REQ-WH-7`). The store checks it itself: the deposit is
+    /// still `burned`, exactly `minted_parts` of its parts are `minted`, every
+    /// other part is `abandoned` (a `burning`, `burned`, `attested` or
+    /// `landed` part blocks it), and it has no recorded sweep. `None` when the
+    /// guard refused it (nothing is written); otherwise how many outbox rows
+    /// were written. Once swept, the guard never passes again.
+    pub fn settle_minted_cctp_deposit(
+        &self,
+        chain: &str,
+        settlement: &Erc20Settlement,
+        minted_parts: u64,
+    ) -> Result<Option<usize>> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.settle_minted_cctp_deposit(chain, settlement, minted_parts),
+            DbInner::Postgres(p) => p.settle_minted_cctp_deposit(chain, settlement, minted_parts),
         }
     }
 

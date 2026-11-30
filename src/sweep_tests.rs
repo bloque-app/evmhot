@@ -3091,13 +3091,13 @@ fn per_transfer_max_that_can_leave_a_part_below_min_is_refused_at_load() {
 
 // --------------------------------------------------------------- the contract
 
-fn contract_validator() -> jsonschema::Validator {
+pub(crate) fn contract_validator() -> jsonschema::Validator {
     let schema: Value =
         serde_json::from_str(include_str!("../contracts/deposit_swept/schema.json")).unwrap();
     jsonschema::validator_for(&schema).expect("the published schema compiles")
 }
 
-fn assert_valid(validator: &jsonschema::Validator, instance: &Value, what: &str) {
+pub(crate) fn assert_valid(validator: &jsonschema::Validator, instance: &Value, what: &str) {
     let errors: Vec<String> = validator
         .iter_errors(instance)
         .map(|e| format!("{e} at {}", e.instance_path()))
@@ -3167,6 +3167,81 @@ async fn deposit_swept_payload_matches_the_published_contract() {
     let legacy_payload = sweeper.erc20_swept_payload(&id, &fx.addr, &legacy, None, &[old]);
     assert_valid(&validator, &legacy_payload, "a legacy deposit_swept");
 
+    // A cctp_burn deposit (contract 1.1.0, REQ-WH-12): the production builder,
+    // fed the 1.1.0 fixture's deposit and its minted part, produces the fixture.
+    let cctp: Value = serde_json::from_str(include_str!(
+        "../contracts/deposit_swept/fixtures/base-usdc-cctp.json"
+    ))
+    .unwrap();
+    let base = fx.sweeper(&rpc, |c| {
+        c.name = "base".into();
+        c.chain_id = 8453;
+    });
+    let entry = &cctp["sweeps"][0];
+    let part = crate::db::CctpPart {
+        id: 1,
+        chain: "base".into(),
+        deposit_key: format!("{}:7", cctp["original_tx_hash"].as_str().unwrap()),
+        part_index: 0,
+        amount: cctp["amount"].as_str().unwrap().into(),
+        state: crate::db::PartState::Minted,
+        burn_intent_id: 1,
+        dest_head: 0,
+        params: crate::db::CctpParams {
+            token_messenger: TARGET_A.into(),
+            message_transmitter: TARGET_A.into(),
+            destination: entry["sweep_network"].as_str().unwrap().into(),
+            destination_token: TARGET_A.into(),
+            mint_recipient: entry["sweep_target"].as_str().unwrap().into(),
+            source_domain: 6,
+            destination_domain: 7,
+            attestation_url: "https://attestation.example.invalid".into(),
+            min_finality_threshold: 2000,
+            max_fee: "0".into(),
+        },
+        burn: Some(crate::db::BurnRecord {
+            tx_hash: entry["burn_tx_hash"].as_str().unwrap().into(),
+            block_number: 1,
+            block_hash: hash32(0xb1),
+            accepted_at: 0,
+            message: "0x".into(),
+        }),
+        attestation: None,
+        reattestations: 0,
+        mint: Some(crate::db::MintRecord {
+            tx_hash: entry["sweep_tx_hash"].as_str().unwrap().into(),
+            block_number: entry["sweep_block_number"].as_u64().unwrap(),
+            block_hash: entry["sweep_block_hash"].as_str().unwrap().into(),
+            log_index: entry["sweep_log_index"].as_u64().unwrap(),
+            amount: entry["sweep_amount"].as_str().unwrap().into(),
+        }),
+    };
+    let cctp_deposit = crate::db::Erc20Deposit {
+        key: part.deposit_key.clone(),
+        account_id: cctp["registration_id"].as_str().unwrap().into(),
+        amount: cctp["amount"].as_str().unwrap().into(),
+        token_address: cctp["token_address"].as_str().unwrap().into(),
+        token_symbol: "USDC".into(),
+        from_address: cctp["from_address"].as_str().map(Into::into),
+    };
+    let built = base
+        .cctp_swept_payload(
+            cctp["id"].as_str().unwrap(),
+            cctp["account_id"].as_str().unwrap(),
+            &cctp_deposit,
+            Some(6),
+            std::slice::from_ref(&part),
+        )
+        .unwrap();
+    assert_valid(&validator, &built, "a cctp_burn deposit_swept");
+    assert_eq!(built, cctp, "the 1.1.0 fixture, field for field");
+    // A part that is not minted is never reported.
+    let mut attested = part.clone();
+    attested.state = crate::db::PartState::Attested;
+    assert!(base
+        .cctp_swept_payload("x", "y", &cctp_deposit, None, &[attested])
+        .is_err());
+
     // The published fixtures are valid against the same schema.
     for fixture in [
         include_str!("../contracts/deposit_swept/fixtures/polygon-usdc-single.json"),
@@ -3175,6 +3250,69 @@ async fn deposit_swept_payload_matches_the_published_contract() {
     ] {
         let value: Value = serde_json::from_str(fixture).unwrap();
         assert_valid(&validator, &value, "a published fixture");
+    }
+}
+
+/// REQ-WH-11 (contract 1.1.0 is additive): a deposit swept by a transfer keeps
+/// its 1.0.0 body exactly. The production builder, fed the published 1.0.0
+/// fixtures' deposits and sweeps, produces those fixtures field for field, with
+/// no `sweep_network` or `burn_tx_hash`, and the same bytes as before 1.1.0.
+#[tokio::test]
+async fn req_wh_11_a_transfer_deposit_swept_is_the_1_0_0_fixture() {
+    let fx = fixture();
+    let rpc = Rpc::start(0, vec![sweep_tx(902)], vec![]).await;
+    let sweeper = fx.sweeper(&rpc, |_| {});
+    for (text, golden) in [
+        (
+            include_str!("../contracts/deposit_swept/fixtures/polygon-usdc-single.json"),
+            r#"{"account_id":"0x742d35cc6634c0532925a3b844bc454e4438f44e","amount":"25000000","chain":"polygon","chain_id":137,"event":"deposit_swept","from_address":"0x00000000000000000000000000000000000a11ce","id":"polygon:0x1111111111111111111111111111111111111111111111111111111111111111:42","original_tx_hash":"0x1111111111111111111111111111111111111111111111111111111111111111","registration_id":"user_123","sweep_tx_hash":"0x2222222222222222222222222222222222222222222222222222222222222222","sweeps":[{"sweep_amount":"25000000","sweep_block_hash":"0x3333333333333333333333333333333333333333333333333333333333333333","sweep_block_number":64000123,"sweep_log_index":17,"sweep_target":"0x584a9e72ebc1cdba2f20233764eef08d528792ca","sweep_tx_hash":"0x2222222222222222222222222222222222222222222222222222222222222222"}],"token_address":"0x3c499c542cef5e3811e1192ce70d8cc03d5c3359","token_decimals":6,"token_symbol":"USDC","token_type":"erc20"}"#,
+        ),
+        (
+            include_str!("../contracts/deposit_swept/fixtures/polygon-usdc-split.json"),
+            r#"{"account_id":"0x742d35cc6634c0532925a3b844bc454e4438f44e","amount":"70000000000","chain":"polygon","chain_id":137,"event":"deposit_swept","from_address":"0x00000000000000000000000000000000000b0b00","id":"polygon:0x4444444444444444444444444444444444444444444444444444444444444444:3","original_tx_hash":"0x4444444444444444444444444444444444444444444444444444444444444444","registration_id":"user_123","sweep_tx_hash":"0x5555555555555555555555555555555555555555555555555555555555555555","sweeps":[{"sweep_amount":"50000000000","sweep_block_hash":"0x6666666666666666666666666666666666666666666666666666666666666666","sweep_block_number":64000200,"sweep_log_index":5,"sweep_target":"0x584a9e72ebc1cdba2f20233764eef08d528792ca","sweep_tx_hash":"0x5555555555555555555555555555555555555555555555555555555555555555"},{"sweep_amount":"20000000000","sweep_block_hash":"0x8888888888888888888888888888888888888888888888888888888888888888","sweep_block_number":64000207,"sweep_log_index":9,"sweep_target":"0x584a9e72ebc1cdba2f20233764eef08d528792ca","sweep_tx_hash":"0x7777777777777777777777777777777777777777777777777777777777777777"}],"token_address":"0x3c499c542cef5e3811e1192ce70d8cc03d5c3359","token_decimals":6,"token_symbol":"USDC","token_type":"erc20"}"#,
+        ),
+    ] {
+        let fixture: Value = serde_json::from_str(text).unwrap();
+        let original = fixture["original_tx_hash"].as_str().unwrap();
+        let log_index = fixture["id"].as_str().unwrap().rsplit(':').next().unwrap();
+        let deposit = crate::db::Erc20Deposit {
+            key: format!("{original}:{log_index}"),
+            account_id: fixture["registration_id"].as_str().unwrap().into(),
+            amount: fixture["amount"].as_str().unwrap().into(),
+            token_address: fixture["token_address"].as_str().unwrap().into(),
+            token_symbol: fixture["token_symbol"].as_str().unwrap().into(),
+            from_address: fixture["from_address"].as_str().map(Into::into),
+        };
+        let sweeps: Vec<SweepRecord> = fixture["sweeps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| SweepRecord {
+                sweep_tx_hash: e["sweep_tx_hash"].as_str().unwrap().into(),
+                sweep_block_number: e["sweep_block_number"].as_u64().unwrap(),
+                sweep_block_hash: e["sweep_block_hash"].as_str().unwrap().into(),
+                sweep_log_index: e["sweep_log_index"].as_u64().unwrap(),
+                sweep_amount: e["sweep_amount"].as_str().unwrap().into(),
+                sweep_target: e["sweep_target"].as_str().map(Into::into),
+            })
+            .collect();
+        let payload = sweeper.erc20_swept_payload(
+            fixture["id"].as_str().unwrap(),
+            fixture["account_id"].as_str().unwrap(),
+            &deposit,
+            Some(6),
+            &sweeps,
+        );
+        assert_eq!(payload, fixture, "the 1.0.0 fixture, field for field");
+        assert_eq!(
+            payload.to_string(),
+            golden,
+            "the same bytes as before 1.1.0"
+        );
+        for entry in payload["sweeps"].as_array().unwrap() {
+            assert!(entry.get("sweep_network").is_none());
+            assert!(entry.get("burn_tx_hash").is_none());
+        }
     }
 }
 
