@@ -432,14 +432,18 @@ impl HotWalletService {
                 Arc::clone(&ctx.faucet),
             )
             .with_attestation(Arc::clone(&attestation));
-            // REQ-SW-16: a cctp_burn target's pre-burn reads and the head recorded
-            // on each burn read its destination network.
+            // REQ-SW-16, REQ-SW-18: a cctp_burn target's pre-burn reads, the head
+            // recorded on each burn and the mint lookup read its destination
+            // network, at that network's own detection height.
             for target in ctx.cfg.token_targets.values() {
                 if let Some(cctp) = &target.cctp {
                     if let Some(dest) = self.chains.iter().find(|c| c.cfg.name == cctp.destination)
                     {
-                        sweeper =
-                            sweeper.with_destination(&cctp.destination, dest.provider.clone());
+                        sweeper = sweeper.with_destination(
+                            &cctp.destination,
+                            dest.provider.clone(),
+                            dest.cfg.block_offset_from_head,
+                        );
                     }
                 }
             }

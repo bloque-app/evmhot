@@ -2,6 +2,8 @@
 mod attest_leg;
 #[path = "sweeper_cctp.rs"]
 mod cctp_leg;
+#[path = "sweeper_mint.rs"]
+mod mint_leg;
 
 use crate::{
     config::{next_sweep_part, ChainConfig, SweepTarget, TargetKind},
@@ -44,6 +46,9 @@ pub struct Sweeper {
     /// `cctp_burn` destinations' providers, by network name: the pre-burn reads
     /// and the head recorded on a burn read them (`REQ-SW-16`).
     destinations: HashMap<String, RootProvider<BoxTransport>>,
+    /// Each destination's `block_offset_from_head`: a mint is acted on only at
+    /// or below the destination's detection height (`REQ-SW-18`, `REQ-DT-7`).
+    destination_offsets: HashMap<String, u64>,
     /// The pre-burn reads of this pass, by token (`REQ-SW-16`: cached for a pass).
     pass_reads: std::sync::Mutex<HashMap<String, cctp_leg::PassReads>>,
     /// The `cctp_config` spell per token: what was raised, and when.
@@ -65,6 +70,10 @@ pub struct Sweeper {
     /// Each burned part's poll schedule, by part id. In memory: `accepted_at`
     /// is stored, so a restart loses only the once-a-minute spacing.
     attest_polls: std::sync::Mutex<HashMap<i64, attest_leg::PartPoll>>,
+    /// The mint lookup's memory of attested parts (`REQ-SW-18`): the mint
+    /// transaction the API reported, and how far the log search has gone. In
+    /// memory: after a restart the search starts again at the stored head.
+    mint_lookup: std::sync::Mutex<mint_leg::MintLookup>,
     /// Test-only: the `eth_getCode` reads of the sender check made so far.
     #[cfg(test)]
     code_reads: std::sync::atomic::AtomicU64,
@@ -174,6 +183,7 @@ impl Sweeper {
             crash_at: std::sync::Mutex::new(None),
             stuck_after_passes: std::sync::atomic::AtomicU64::new(0),
             destinations: HashMap::new(),
+            destination_offsets: HashMap::new(),
             pass_reads: std::sync::Mutex::new(HashMap::new()),
             cctp_config_raised: std::sync::Mutex::new(HashMap::new()),
             tokens_with_parts: std::sync::Mutex::new(HashSet::new()),
@@ -181,6 +191,7 @@ impl Sweeper {
             sender_unchecked: std::sync::Mutex::new(HashMap::new()),
             attestation: None,
             attest_polls: std::sync::Mutex::new(HashMap::new()),
+            mint_lookup: std::sync::Mutex::new(mint_leg::MintLookup::default()),
             #[cfg(test)]
             code_reads: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -188,9 +199,17 @@ impl Sweeper {
         }
     }
 
-    /// The provider of a `cctp_burn` target's destination network.
-    pub fn with_destination(mut self, name: &str, provider: RootProvider<BoxTransport>) -> Self {
+    /// The provider of a `cctp_burn` target's destination network, and that
+    /// network's `block_offset_from_head` (its detection height, `REQ-DT-7`).
+    pub fn with_destination(
+        mut self,
+        name: &str,
+        provider: RootProvider<BoxTransport>,
+        block_offset_from_head: u64,
+    ) -> Self {
         self.destinations.insert(name.to_string(), provider);
+        self.destination_offsets
+            .insert(name.to_string(), block_offset_from_head);
         self
     }
 
@@ -326,6 +345,11 @@ impl Sweeper {
         // a part's trouble never fails the pass.
         if let Err(e) = self.attest_parts().await {
             warn!("[{}] attestation pass failed: {:?}", self.chain.name, e);
+        }
+        // REQ-SW-18: attested parts' mints are looked for on the destination,
+        // after attestation so a part attested this pass is looked for at once.
+        if let Err(e) = self.find_mints().await {
+            warn!("[{}] mint lookup pass failed: {:?}", self.chain.name, e);
         }
         Ok(())
     }
@@ -1939,8 +1963,15 @@ impl Sweeper {
     /// `landed` (a burn that left the address and failed its check, INV-5). So
     /// does it in the `REQ-SW-14` reservation, which sums this for the deposits
     /// waiting for a person. A transfer route's deposit has no parts.
-    // T-005-08: when a minted part's mint is recorded as the deposit's sweep, the
-    // part must stop counting here, or its amount is paid twice.
+    ///
+    /// A minted part is the record of its sweep (F-005 T-005-08): its mint and
+    /// coordinate are stored on the part, never as a row of `sweeps`, so each
+    /// burned amount is counted here exactly once, as a part. Recorded sweeps
+    /// and parts of one deposit are otherwise summed: they are different
+    /// money. The one mix that would count an amount twice is a `minted` part
+    /// beside a recorded sweep of the same deposit (its mint written as a sweep
+    /// too); no path makes one, and this refuses to say what such a deposit is
+    /// owed rather than pay it twice.
     async fn remaining_owed(&self, group: &[Erc20Deposit]) -> Result<U256> {
         let keys: Vec<String> = group.iter().map(|d| d.key.clone()).collect();
         let mut owed = U256::ZERO;
@@ -1948,33 +1979,65 @@ impl Sweeper {
             owed += U256::from_str(&deposit.amount)?;
         }
         let mut paid = U256::ZERO;
-        for record in self.recorded_sweeps(&keys).await? {
+        let (sweeps, swept_keys) = self.recorded_sweeps_by_key(&keys).await?;
+        for record in sweeps {
             paid += U256::from_str(&record.sweep_amount)?;
         }
         if group.iter().any(|d| self.may_have_parts(&d.token_address)) {
-            paid += self.parts_paid(&keys).await?;
+            let parts = self.live_parts_of(&keys).await?;
+            if let Some(p) = parts.iter().find(|p| {
+                p.state == crate::db::PartState::Minted && swept_keys.contains(&p.deposit_key)
+            }) {
+                return Err(anyhow::anyhow!(
+                    "deposit {} has a recorded sweep and a minted cctp_burn part (part {}): its amount would be counted twice",
+                    p.deposit_key,
+                    p.part_index
+                ));
+            }
+            for part in parts {
+                paid += U256::from_str(&part.amount)?;
+            }
         }
         Ok(owed.saturating_sub(paid))
     }
 
+    /// Test-only: what a deposit is still owed, as the sweeper reckons it.
+    #[cfg(test)]
+    pub(crate) async fn remaining_owed_for_tests(&self, deposit: &Erc20Deposit) -> Result<U256> {
+        self.remaining_owed(std::slice::from_ref(deposit)).await
+    }
+
     /// Distinct sweeps recorded against any deposit of the group.
     async fn recorded_sweeps(&self, keys: &[String]) -> Result<Vec<SweepRecord>> {
+        Ok(self.recorded_sweeps_by_key(keys).await?.0)
+    }
+
+    /// Distinct sweeps recorded against any deposit of the group, and the keys
+    /// of the deposits that have at least one.
+    async fn recorded_sweeps_by_key(
+        &self,
+        keys: &[String],
+    ) -> Result<(Vec<SweepRecord>, HashSet<String>)> {
         let mut seen: HashSet<(String, u64)> = HashSet::new();
+        let mut swept_keys: HashSet<String> = HashSet::new();
         let mut out = Vec::new();
         for key in keys {
             let chain_name = self.chain.name.clone();
-            let key = key.clone();
+            let k = key.clone();
             let records = self
                 .db
-                .blocking(move |db| db.get_sweeps(&chain_name, &key))
+                .blocking(move |db| db.get_sweeps(&chain_name, &k))
                 .await?;
+            if !records.is_empty() {
+                swept_keys.insert(key.clone());
+            }
             for record in records {
                 if seen.insert((record.sweep_tx_hash.clone(), record.sweep_log_index)) {
                     out.push(record);
                 }
             }
         }
-        Ok(out)
+        Ok((out, swept_keys))
     }
 
     /// Settlements for the group's deposits that have a recorded sweep, with
@@ -2143,6 +2206,12 @@ impl Sweeper {
             .blocking(move |db| db.finish_sweep_intent(id, &state))
             .await
     }
+}
+
+/// The mint check, for the mint lookup's tests.
+#[cfg(test)]
+pub(crate) mod mint_leg_for_tests {
+    pub(crate) use super::mint_leg::{evaluate_mint_receipt, MintExpectations, MintVerdict};
 }
 
 /// The burn receipt check, for the source leg's tests.

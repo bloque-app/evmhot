@@ -300,7 +300,7 @@ One process. For each configured network it runs a **monitor** and a **sweeper**
   - Both empty, or both an EIP-7702 delegation designator (`0xef0100` and 20 bytes): the burn may proceed.
   - Both other code: the deposit enters `needs_review` (`contract_sender`).
   - A failed read or a disagreement: no burn this pass. After an hour of that, `sender_unchecked`, then hourly.
-- `REQ-SW-18` **(attestation built, F-005 T-005-07; the mint and the relay not built)** For each part in flight, evmhot polls the attestation API for the burn's message, no
+- `REQ-SW-18` **(attestation built, F-005 T-005-07; the mint lookup built, T-005-08; the relay not built)** For each part in flight, evmhot polls the attestation API for the burn's message, no
   sooner than 10 minutes after the burn, then once a minute. A 404 or empty answer is pending; a 429 pauses every
   attestation request for 5 minutes.
   - **The mint:** it passes only if a destination receipt holds the transmitter's `MessageReceived` with the part's

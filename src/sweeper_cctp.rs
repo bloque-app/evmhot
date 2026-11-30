@@ -22,10 +22,13 @@
 //! burn: its sender's code is read at the latest block on two endpoints, one
 //! verdict is stored per deposit, and the first stored verdict stands.
 //!
+//! Attestation (T-005-07) is `sweeper_attest.rs`; the mint lookup (T-005-08)
+//! is `sweeper_mint.rs`, and a part found minted there is `minted`.
+//!
 //! Left for later tasks:
-//! - T-005-08, T-005-09: the mint and the relay. Attestation (T-005-07) is
-//!   `sweeper_attest.rs`; a part stops at `attested`.
-//! - T-005-10: `deposit_swept` 1.1.0.
+//! - T-005-09: the relay, for an attested part whose nonce is unused.
+//! - T-005-10: `deposit_swept` 1.1.0, and moving a burned deposit whose every
+//!   part is minted to `swept`, in one transaction with its outbox rows.
 
 use super::{get_token_balance, Outcome, Sweeper, NATIVE_TOKEN};
 use crate::cctp::{
@@ -871,16 +874,6 @@ impl Sweeper {
             .unwrap()
             .get(&token.to_lowercase())
             .map(|(detail, _)| detail.clone())
-    }
-
-    /// Σ of the amounts of these deposits' parts not abandoned: what counts as
-    /// paid in what they are owed (`remaining_owed`).
-    pub(super) async fn parts_paid(&self, keys: &[String]) -> Result<U256> {
-        let mut paid = U256::ZERO;
-        for part in self.live_parts_of(keys).await? {
-            paid += U256::from_str(&part.amount)?;
-        }
-        Ok(paid)
     }
 
     /// These deposits' parts that are not abandoned, oldest first, in one read.
