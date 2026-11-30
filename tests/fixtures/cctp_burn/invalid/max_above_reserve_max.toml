@@ -1,0 +1,43 @@
+# expect: above the reserve target's max
+[[chains]]
+name = "base"
+chain_id = 8453
+rpc_url = "https://base-a.example.invalid"
+rpc_urls = ["https://base-b.example.invalid"]
+treasury_address = "0x1111111111111111111111111111111111111111"
+faucet_address = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"
+allowed_token_addresses = ["0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"]
+block_offset_from_head = 20
+min_deposit_default = "1000000"
+
+[chains.token_targets."0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"]
+kind = "cctp_burn"
+token_messenger = "0x28b5a0e9C621a5BadaA536219b3a228C8168cf5d"
+message_transmitter = "0x81D40F21F12A8F0E3252Bccb954D722d4c464B64"
+destination = "polygon"
+destination_token = "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359"
+source_domain = 6
+destination_domain = 7
+mint_recipient = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+attestation_url = "https://attestation.example.invalid"
+clients = ["https://client.example.invalid/hooks/reserve"]
+min = "1000000"
+max = "60000000000"
+per_transfer = true
+admits_only = true
+others = "hold"
+
+[[chains]]
+name = "polygon"
+chain_id = 137
+rpc_url = "https://polygon.example.invalid"
+treasury_address = "0x2222222222222222222222222222222222222222"
+faucet_address = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"
+allowed_token_addresses = ["0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359"]
+
+[chains.token_targets."0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359"]
+kind = "transfer"
+address = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+admits_only = true
+min = "1000000"
+max = "50000000000"

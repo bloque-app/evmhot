@@ -88,6 +88,7 @@ impl Shape {
             per_transfer: matches!(self, Shape::PerTransfer | Shape::PerTransferMax),
             notify_url: None,
             notify_token_env: None,
+            cctp: None,
         }
     }
 }

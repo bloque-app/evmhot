@@ -1,4 +1,5 @@
 // Library modules
+pub mod cctp;
 pub mod config;
 pub mod db;
 pub(crate) mod faucet;

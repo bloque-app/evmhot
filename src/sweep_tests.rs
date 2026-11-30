@@ -489,6 +489,7 @@ fn target_for(
             per_transfer: false,
             notify_url: None,
             notify_token_env: None,
+            cctp: None,
         };
         build(&mut target);
         chain.token_targets.insert(token, target);
@@ -931,6 +932,7 @@ async fn req_sw_6_hold_detects_and_notifies_but_never_sweeps_then_releases() {
                 per_transfer: false,
                 notify_url: None,
                 notify_token_env: None,
+                cctp: None,
             },
         );
     };
