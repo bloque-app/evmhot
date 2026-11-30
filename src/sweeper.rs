@@ -50,6 +50,16 @@ pub struct Sweeper {
     /// read once per pass. With the tokens whose target is `cctp_burn`, the only
     /// ones whose deposits' parts are read: a plain token's never are.
     tokens_with_parts: std::sync::Mutex<HashSet<String>>,
+    /// Two independent endpoints of this network, each its own provider (not the
+    /// pool): the sender check reads a sender's code on both (`REQ-SW-17`).
+    sender_endpoints: Vec<RootProvider<BoxTransport>>,
+    /// Deposits whose sender check has no verdict: when that began, and when
+    /// `sender_unchecked` was last raised. In memory: a restart starts the hour
+    /// again (the spec does not ask for more).
+    sender_unchecked: std::sync::Mutex<HashMap<String, cctp_leg::SenderUnchecked>>,
+    /// Test-only: the `eth_getCode` reads of the sender check made so far.
+    #[cfg(test)]
+    code_reads: std::sync::atomic::AtomicU64,
     /// Test-only: how many per-deposit reads of `cctp_parts` the sweeper made.
     #[cfg(test)]
     parts_reads: std::sync::atomic::AtomicU64,
@@ -159,6 +169,10 @@ impl Sweeper {
             pass_reads: std::sync::Mutex::new(HashMap::new()),
             cctp_config_raised: std::sync::Mutex::new(HashMap::new()),
             tokens_with_parts: std::sync::Mutex::new(HashSet::new()),
+            sender_endpoints: Vec::new(),
+            sender_unchecked: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            code_reads: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             parts_reads: std::sync::atomic::AtomicU64::new(0),
         }
@@ -167,6 +181,13 @@ impl Sweeper {
     /// The provider of a `cctp_burn` target's destination network.
     pub fn with_destination(mut self, name: &str, provider: RootProvider<BoxTransport>) -> Self {
         self.destinations.insert(name.to_string(), provider);
+        self
+    }
+
+    /// The network's endpoints for the sender check, one provider each
+    /// (`REQ-SW-17`); the check reads on the first two.
+    pub fn with_sender_endpoints(mut self, endpoints: Vec<RootProvider<BoxTransport>>) -> Self {
+        self.sender_endpoints = endpoints;
         self
     }
 
@@ -251,6 +272,7 @@ impl Sweeper {
         // REQ-SW-16: the pre-burn reads are made once per pass.
         self.pass_reads.lock().unwrap().clear();
         self.refresh_tokens_with_parts().await?;
+        self.prune_sender_unchecked().await?;
         self.recheck_review_gone().await?;
         let chain_name = self.chain.name.clone();
         let (erc20, native, open) = {
@@ -2111,6 +2133,7 @@ impl Sweeper {
 /// The burn receipt check, for the source leg's tests.
 #[cfg(test)]
 pub(crate) mod cctp_leg_for_tests {
+    pub(crate) use super::cctp_leg::classify_sender_code;
     pub(crate) use super::cctp_leg::BurnExpectations as Expect;
     use super::cctp_leg::{evaluate_burn_receipt, BurnVerdict};
 

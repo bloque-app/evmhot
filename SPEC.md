@@ -295,7 +295,7 @@ One process. For each configured network it runs a **monitor** and a **sweeper**
   - **In flight:** an accepted burn's part is in flight until its mint passes. It counts as paid in what the deposit
     is owed and in the `REQ-SW-14` reservation. A deposit with nothing left to burn and a part in flight is
     **burned**; it is swept only once every part's mint passes.
-- `REQ-SW-17` **(not built)** Before a deposit's first burn, evmhot reads its sender's code on two endpoints, and
+- `REQ-SW-17` Before a deposit's first burn, evmhot reads its sender's code on two endpoints, and
   stores the verdict with the deposit.
   - Both empty, or both an EIP-7702 delegation designator (`0xef0100` and 20 bytes): the burn may proceed.
   - Both other code: the deposit enters `needs_review` (`contract_sender`).
@@ -453,7 +453,7 @@ more is owed (amendment 0004).
 - `REQ-OB-4` An alert is a log line starting `EVMHOT_ALERT kind=<kind> network=<network>`, with the deposit's identity
   and transaction where there are some. Kinds: `sweep_review`, `balance_shortfall`, `no_sender`, `pair_blocked`
   (review or failed blockers only), `dust`, `settled_without_sweep`, `native_sweep_failed`, `review_self_resolved`,
-  `sweep_stuck`, `notify_failed`, `faucet_low` (amendment 0007), `cctp_config` (amendment 0008), `contract_sender`, `sender_unchecked`, `cctp_unminted` and `relay_failing` (amendment 0008, not built), and with `REQ-OB-1`/`REQ-OB-2` `lag` and `provider`. `dust` and `pair_blocked` are raised once per deposit
+  `sweep_stuck`, `notify_failed`, `faucet_low` (amendment 0007), `cctp_config` (amendment 0008), `contract_sender`, `sender_unchecked` (amendment 0008), `cctp_unminted` and `relay_failing` (amendment 0008, not built), and with `REQ-OB-1`/`REQ-OB-2` `lag` and `provider`. `dust` and `pair_blocked` are raised once per deposit
   and blocking state. (Amendment 0004.)
 - `REQ-FC-4` Per network, evmhot reads the faucet's balance every 5 minutes and raises `faucet_low` when it is below
   the chain's `faucet_low_balance` (wei; default 20 × `existential_deposit`; zero is refused at load): on the first

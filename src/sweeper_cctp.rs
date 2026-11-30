@@ -18,8 +18,11 @@
 //! in flight is `burned`: out of the plan, never marked swept here, and no
 //! `deposit_swept` is sent for it (F-005 T-005-05).
 //!
+//! The sender check (`REQ-SW-17`, F-005 T-005-06) runs before a deposit's first
+//! burn: its sender's code is read at the latest block on two endpoints, one
+//! verdict is stored per deposit, and the first stored verdict stands.
+//!
 //! Left for later tasks:
-//! - T-005-06: the sender check (`REQ-SW-17`) before a deposit's first burn.
 //! - T-005-07 to T-005-09: attestation, the mint and the relay.
 //! - T-005-10: `deposit_swept` 1.1.0.
 
@@ -34,7 +37,7 @@ use crate::cctp_abi::{
 use crate::config::{next_sweep_part, CctpBurnTarget, SweepTarget};
 use crate::db::{
     BurnRecord, CctpParams, CctpPart, Erc20Deposit, IntentTx, NewCctpPart, PartState, Route,
-    SweepIntent,
+    SenderVerdict, SweepIntent,
 };
 use alloy::network::TransactionBuilder;
 use alloy::primitives::{Address, B256, U256};
@@ -43,6 +46,7 @@ use alloy::rpc::types::{TransactionReceipt, TransactionRequest};
 use alloy::sol_types::{SolCall, SolEvent};
 use alloy::transports::{BoxTransport, RpcError, TransportError};
 use anyhow::{anyhow, Result};
+use std::collections::HashSet;
 use std::str::FromStr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, error, info, warn};
@@ -50,6 +54,33 @@ use tracing::{debug, error, info, warn};
 /// `cctp_config` is raised when a spell starts or its reason changes, then
 /// again hourly while it lasts.
 const CCTP_CONFIG_REPEAT: Duration = Duration::from_secs(60 * 60);
+
+/// `sender_unchecked` is raised once a deposit's sender check has had no
+/// verdict for this long, then again at this interval (`REQ-SW-17`).
+const SENDER_UNCHECKED_AFTER: Duration = Duration::from_secs(60 * 60);
+
+/// A deposit's sender check without a verdict: when it began, and when
+/// `sender_unchecked` was last raised.
+pub(super) struct SenderUnchecked {
+    since: Instant,
+    last_raised: Option<Instant>,
+}
+
+/// An EIP-7702 delegation designator: `0xef0100` and a 20-byte address.
+const DELEGATION_PREFIX: [u8; 3] = [0xef, 0x01, 0x00];
+
+/// What an address's code says about who controls it (`REQ-SW-17`): none is
+/// `Empty`, exactly the designator and 20 bytes `Delegation`, anything else
+/// `Contract`.
+pub(crate) fn classify_sender_code(code: &[u8]) -> SenderVerdict {
+    if code.is_empty() {
+        SenderVerdict::Empty
+    } else if code.len() == DELEGATION_PREFIX.len() + 20 && code.starts_with(&DELEGATION_PREFIX) {
+        SenderVerdict::Delegation
+    } else {
+        SenderVerdict::Contract
+    }
+}
 
 /// Accepted approvals of one messenger for one deposit after which an
 /// allowance still short of the part sends the deposit to review instead of
@@ -450,6 +481,161 @@ impl Sweeper {
         self.parts_reads.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Test-only: the sender check's `eth_getCode` reads made so far.
+    #[cfg(test)]
+    pub(crate) fn code_reads(&self) -> u64 {
+        self.code_reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Test-only: pretends a deposit's unchecked spell began `by` earlier.
+    #[cfg(test)]
+    pub(crate) fn age_sender_unchecked(&self, key: &str, by: Duration) {
+        if let Some(u) = self.sender_unchecked.lock().unwrap().get_mut(key) {
+            u.since = u.since.checked_sub(by).unwrap();
+            u.last_raised = u.last_raised.map(|t| t.checked_sub(by).unwrap());
+        }
+    }
+
+    /// The deposit's sender verdict (`REQ-SW-17`): the stored one when there is
+    /// one (no read at all), otherwise the sender's code read at the latest
+    /// block on two endpoints. Both reads must succeed and classify alike to
+    /// store a verdict; otherwise nothing is stored, the result is `None` (no
+    /// burn this pass) and `sender_unchecked` is raised after an hour.
+    async fn sender_verdict(&self, deposit: &Erc20Deposit) -> Result<Option<SenderVerdict>> {
+        let (c, k) = (self.chain.name.clone(), deposit.key.clone());
+        if let Some(stored) = self
+            .db
+            .blocking(move |db| db.get_sender_verdict(&c, &k))
+            .await?
+        {
+            return Ok(Some(stored));
+        }
+        let outcome = self.read_sender_code(deposit).await;
+        let verdict = match outcome {
+            Ok(v) => v,
+            Err(why) => {
+                self.note_sender_unchecked(&deposit.key, &why);
+                return Ok(None);
+            }
+        };
+        let (c, k) = (self.chain.name.clone(), deposit.key.clone());
+        // The first stored verdict stands, whatever this read says.
+        let stored = self
+            .db
+            .blocking(move |db| db.record_sender_verdict(&c, &k, verdict))
+            .await?;
+        if self
+            .sender_unchecked
+            .lock()
+            .unwrap()
+            .remove(&deposit.key)
+            .is_some()
+        {
+            info!(
+                "[{}] deposit {}: the sender check has a verdict again",
+                self.chain.name, deposit.key
+            );
+        }
+        info!(
+            "[{}] deposit {}: sender check verdict {}",
+            self.chain.name,
+            deposit.key,
+            stored.as_str()
+        );
+        Ok(Some(stored))
+    }
+
+    /// The sender's code on the first two endpoints, classified; an error says
+    /// why there is no verdict.
+    async fn read_sender_code(
+        &self,
+        deposit: &Erc20Deposit,
+    ) -> std::result::Result<SenderVerdict, String> {
+        let [a, b, ..] = self.sender_endpoints.as_slice() else {
+            return Err(format!(
+                "the sender check needs two endpoints; this network has {}",
+                self.sender_endpoints.len()
+            ));
+        };
+        let sender = deposit
+            .from_address
+            .as_deref()
+            .ok_or_else(|| "the deposit has no sender".to_string())?;
+        let sender = Address::from_str(sender).map_err(|e| format!("sender {sender}: {e}"))?;
+        #[cfg(test)]
+        self.code_reads
+            .fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+        let (ra, rb) = tokio::join!(a.get_code_at(sender), b.get_code_at(sender));
+        let ra = ra.map_err(|e| format!("endpoint 1 eth_getCode: {e}"))?;
+        let rb = rb.map_err(|e| format!("endpoint 2 eth_getCode: {e}"))?;
+        let (va, vb) = (classify_sender_code(&ra), classify_sender_code(&rb));
+        if va != vb {
+            return Err(format!(
+                "the endpoints disagree on the sender's code ({} and {})",
+                va.as_str(),
+                vb.as_str()
+            ));
+        }
+        Ok(va)
+    }
+
+    /// Drops the unchecked spells of deposits no longer detected (failed, in
+    /// review, swept, burned), so a deposit that returns starts its hour anew.
+    /// One read of the detected deposits, and only while a spell is open.
+    pub(super) async fn prune_sender_unchecked(&self) -> Result<()> {
+        if self.sender_unchecked.lock().unwrap().is_empty() {
+            return Ok(());
+        }
+        let c = self.chain.name.clone();
+        let detected: HashSet<String> = self
+            .db
+            .blocking(move |db| db.get_detected_erc20_deposits(&c))
+            .await?
+            .into_iter()
+            .map(|d| d.key)
+            .collect();
+        self.sender_unchecked
+            .lock()
+            .unwrap()
+            .retain(|key, _| detected.contains(key));
+        Ok(())
+    }
+
+    /// Test-only: whether a deposit has an open unchecked spell.
+    #[cfg(test)]
+    pub(crate) fn has_sender_unchecked(&self, key: &str) -> bool {
+        self.sender_unchecked.lock().unwrap().contains_key(key)
+    }
+
+    /// No verdict this pass: raises `sender_unchecked` once the spell is an hour
+    /// old, then hourly.
+    fn note_sender_unchecked(&self, key: &str, why: &str) {
+        let now = Instant::now();
+        let mut map = self.sender_unchecked.lock().unwrap();
+        let spell = map.entry(key.to_string()).or_insert(SenderUnchecked {
+            since: now,
+            last_raised: None,
+        });
+        let due = match spell.last_raised {
+            Some(at) => now.duration_since(at) >= SENDER_UNCHECKED_AFTER,
+            None => now.duration_since(spell.since) >= SENDER_UNCHECKED_AFTER,
+        };
+        if due {
+            spell.last_raised = Some(now);
+            error!(
+                "EVMHOT_ALERT kind=sender_unchecked network={} deposit={}:{key} tx=- no sender verdict for {}s: {why}",
+                self.chain.name,
+                self.chain.name,
+                now.duration_since(spell.since).as_secs()
+            );
+        } else {
+            warn!(
+                "[{}] deposit {key}: no burn this pass, the sender check has no verdict: {why}",
+                self.chain.name
+            );
+        }
+    }
+
     /// Whether a deposit has a `cctp_burn` part that is not abandoned.
     pub(super) async fn deposit_has_part(&self, key: &str) -> Result<bool> {
         self.count_parts_read();
@@ -802,7 +988,7 @@ impl Sweeper {
         self.abandon_closed_burning_parts(&keys).await?;
 
         // 1. A per_transfer target needs each deposit's sender (REQ-SW-15).
-        let (live, no_sender): (Vec<Erc20Deposit>, Vec<Erc20Deposit>) =
+        let (mut live, no_sender): (Vec<Erc20Deposit>, Vec<Erc20Deposit>) =
             deposits.into_iter().partition(|d| d.from_address.is_some());
         if !no_sender.is_empty() {
             let keys: Vec<String> = no_sender.iter().map(|d| d.key.clone()).collect();
@@ -811,7 +997,6 @@ impl Sweeper {
         if live.is_empty() {
             return Ok(Outcome::Idle);
         }
-        // TODO(T-005-06): the sender check (REQ-SW-17) before a deposit's first burn.
 
         // 2. What each deposit is still owed, its own parts counted as paid, so
         // a split deposit is burned part by part and never twice (INV-5).
@@ -824,10 +1009,56 @@ impl Sweeper {
             // a part is `landed` (an operator's case, INV-5). Nothing is sent.
             return Ok(Outcome::Idle);
         }
-        // 3. The pre-burn reads, once per pass, and their check.
+        // 2b. The sender check (REQ-SW-17), decided once per deposit and stored:
+        // a contract sender goes to a person (contract_sender) and leaves this
+        // pass's plan (the blocked read of step 4 counts it once), and no verdict
+        // means no burn this pass. A deposit not cleared, still detected, counts
+        // in what the pair owes (REQ-SW-14).
+        let mut cleared = vec![false; live.len()];
+        let mut held = vec![false; live.len()];
+        for (i, deposit) in live.iter().enumerate() {
+            if committed[i].owed.is_zero() {
+                continue;
+            }
+            match self.sender_verdict(deposit).await? {
+                Some(v) if v.may_burn() => cleared[i] = true,
+                Some(_) => {
+                    self.send_to_review(
+                        std::slice::from_ref(&deposit.key),
+                        "contract_sender",
+                        None,
+                        false,
+                    )
+                    .await?;
+                    held[i] = true;
+                }
+                None => {}
+            }
+        }
+        let mut idx = 0;
+        live.retain(|_| {
+            idx += 1;
+            !held[idx - 1]
+        });
+        let mut idx = 0;
+        committed.retain(|_| {
+            idx += 1;
+            !held[idx - 1]
+        });
+        let mut idx = 0;
+        cleared.retain(|_| {
+            idx += 1;
+            !held[idx - 1]
+        });
+        // 3. The pre-burn reads, once per pass, and their check. Made before the
+        // return below, so `cctp_config` is raised and cleared even while every
+        // deposit waits for its sender verdict.
         let reads = self.cctp_reads(&token_str, &target).await;
         let verdict = reads.verdict(&cctp, target.max.unwrap_or(U256::MAX));
         self.note_cctp_verdict(&token_str, &verdict);
+        if !cleared.iter().any(|c| *c) {
+            return Ok(Outcome::Idle);
+        }
         match &verdict {
             PreBurnVerdict::Agrees => {}
             PreBurnVerdict::SkipPass(why) => {
@@ -859,8 +1090,9 @@ impl Sweeper {
             let keys: Vec<String> = live
                 .iter()
                 .zip(&committed)
-                .filter(|(_, c)| !c.owed.is_zero())
-                .map(|(d, _)| d.key.clone())
+                .zip(&cleared)
+                .filter(|((_, c), ok)| **ok && !c.owed.is_zero())
+                .map(|((d, _), _)| d.key.clone())
                 .collect();
             if !keys.is_empty() {
                 self.send_to_review(&keys, "balance_shortfall", None, false)
@@ -870,7 +1102,10 @@ impl Sweeper {
         }
 
         // 5. The oldest deposit with something left to burn: its next part.
-        for (deposit, c) in live.iter().zip(&committed) {
+        for (i, (deposit, c)) in live.iter().zip(&committed).enumerate() {
+            if !cleared[i] {
+                continue;
+            }
             if c.owed.is_zero() {
                 // A `landed` part covers it (see above): nothing is sent.
                 debug!(
