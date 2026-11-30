@@ -303,7 +303,7 @@ One process. For each configured network it runs a **monitor** and a **sweeper**
   - Both empty, or both an EIP-7702 delegation designator (`0xef0100` and 20 bytes): the burn may proceed.
   - Both other code: the deposit enters `needs_review` (`contract_sender`).
   - A failed read or a disagreement: no burn this pass. After an hour of that, `sender_unchecked`, then hourly.
-- `REQ-SW-18` **(attestation built, F-005 T-005-07; the mint lookup built, T-005-08; the relay built, T-005-09; `cctp_unminted` not built)** For each part in flight, evmhot polls the attestation API for the burn's message, no
+- `REQ-SW-18` **(attestation built, F-005 T-005-07; the mint lookup built, T-005-08; the relay built, T-005-09; `cctp_unminted` built, T-005-11)** For each part in flight, evmhot polls the attestation API for the burn's message, no
   sooner than 10 minutes after the burn, then once a minute. A 404 or empty answer is pending; a 429 pauses every
   attestation request for 5 minutes.
   - **The mint:** it passes only if a destination receipt holds the transmitter's `MessageReceived` with the part's
@@ -460,7 +460,7 @@ more is owed (amendment 0004).
 - `REQ-OB-4` An alert is a log line starting `EVMHOT_ALERT kind=<kind> network=<network>`, with the deposit's identity
   and transaction where there are some. Kinds: `sweep_review`, `balance_shortfall`, `no_sender`, `pair_blocked`
   (review or failed blockers only), `dust`, `settled_without_sweep`, `native_sweep_failed`, `review_self_resolved`,
-  `sweep_stuck`, `notify_failed`, `faucet_low` (amendment 0007), `cctp_config` (amendment 0008), `contract_sender`, `sender_unchecked` (amendment 0008), `relay_failing` (amendment 0008), `cctp_unminted` (amendment 0008, not built), and with `REQ-OB-1`/`REQ-OB-2` `lag` and `provider`. `dust` and `pair_blocked` are raised once per deposit
+  `sweep_stuck`, `notify_failed`, `faucet_low` (amendment 0007), `cctp_config` (amendment 0008), `contract_sender`, `sender_unchecked` (amendment 0008), `relay_failing` (amendment 0008), `cctp_unminted` (amendment 0008), and with `REQ-OB-1`/`REQ-OB-2` `lag` and `provider`. `dust` and `pair_blocked` are raised once per deposit
   and blocking state. (Amendment 0004.)
 - `REQ-FC-4` Per network, evmhot reads the faucet's balance every 5 minutes and raises `faucet_low` when it is below
   the chain's `faucet_low_balance` (wei; default 20 × `existential_deposit`; zero is refused at load): on the first

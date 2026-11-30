@@ -78,10 +78,19 @@
     as errors at most hourly per deposit, and the deposit stays `burned`. The store's old swept and single
     failed markers carry `status <> 'burned'` in their `UPDATE`, and error when that matched an existing row.
 - T-005-11 `cctp_unminted`, then a read-only fork test against the deployed contracts; settle the unverified points
-  in `plan.md`.
-  - [ ] `cctp_unminted` also covers a part whose nonce is used on the destination but whose mint never passes the
-    check (T-005-08): today that is only an `error!`, logged once per transaction per process, and a used nonce
-    with no mint found up to the detection height only a `warn!`, at most hourly.
+  in `plan.md`. Done (`sweeper_unminted.rs`, `cctp_fork_tests.rs`): once per pass on the source network, each
+  `burned` or `attested` part whose burn was accepted 60 minutes ago or more raises `cctp_unminted`, then hourly
+  (in memory; a restart raises it again at once), naming the burn, the part, the destination, its age and the
+  attestation status: what the API last answered and its `delayReason` for a burned part, `complete` with nonce
+  and expiry for an attested one. A `landed` part is not in flight and is left to its operator. A part that
+  leaves flight closes the spell with an info line. The fork test (`cargo test --lib cctp_fork -- --ignored
+  --nocapture`) is read-only and settles the plan's unverified points but the 429's shape.
+  - [x] `cctp_unminted` also covers a part whose nonce is used on the destination but whose mint never passes the
+    check (T-005-08): the alert names the transaction and why it does not pass, or that no passing mint was found
+    up to the detection height. The `error!` and the hourly `warn!` stay.
+  - [ ] Seen by the fork test, not acted on: Base now makes a block about every 0.2 s. Windows counted in Base
+    blocks (for example `GONE_BLOCKS_TO_REVIEW` = 64 and `GONE_WATCH_BLOCKS` = 5,000 in `sweeper.rs`, and each
+    network's `block_offset_from_head`) are ten times shorter in time than at 2 s; for the owner to review.
 - T-005-12 Rollout gate: consumers confirm 1.1.0. Then a test deposit on Base in the test environment (the owner
   sends it), then production on the owner's yes. The two Base RPC URLs must be different providers: the load-time
   check compares URL strings only, so two URLs that reach the same node (a trailing slash, a key or a vhost apart)

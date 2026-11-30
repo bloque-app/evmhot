@@ -17,7 +17,9 @@
 //!    search that reaches the detection height without a passing mint starts
 //!    again from the recorded head on the next pass (an endpoint may have
 //!    answered an empty list for a range it had not indexed), and a miss that
-//!    lasts is warned about, at most hourly.
+//!    lasts is warned about, at most hourly. That miss, and a transaction
+//!    that used the nonce but whose mint does not pass, are kept for the part
+//!    and named by `cctp_unminted` (`sweeper_unminted.rs`).
 //! 3. Otherwise nothing: the part is left `attested` for the relayer (T-005-09).
 //!
 //! **The check** ([`evaluate_mint_receipt`]): the receipt is at or below the
@@ -94,6 +96,9 @@ pub(super) struct MintLookup {
     /// with no passing mint found, and when that was last warned about.
     missing_since: HashMap<i64, u64>,
     missing_warned: HashMap<i64, u64>,
+    /// Why a part with a used nonce has no passing mint yet, as the latest
+    /// pass found it: named by `cctp_unminted` (`sweeper_unminted.rs`).
+    problem: HashMap<i64, String>,
 }
 
 impl MintLookup {
@@ -103,6 +108,7 @@ impl MintLookup {
         self.refused.retain(|(id, _)| live.contains(id));
         self.missing_since.retain(|id, _| live.contains(id));
         self.missing_warned.retain(|id, _| live.contains(id));
+        self.problem.retain(|id, _| live.contains(id));
     }
 
     fn forget(&mut self, id: i64) {
@@ -115,6 +121,7 @@ impl MintLookup {
     fn clear_missing(&mut self, id: i64) {
         self.missing_since.remove(&id);
         self.missing_warned.remove(&id);
+        self.problem.remove(&id);
     }
 }
 
@@ -391,6 +398,12 @@ enum Checked {
 }
 
 impl Sweeper {
+    /// Why a part's used nonce has no passing mint, if the lookup found that
+    /// (`cctp_unminted`).
+    pub(super) fn mint_problem(&self, id: i64) -> Option<String> {
+        self.mint_lookup.lock().unwrap().problem.get(&id).cloned()
+    }
+
     /// Remembers the mint transaction the attestation API reported for a part.
     pub(super) fn note_reported_mint(&self, part: &CctpPart, tx: B256) {
         let known = self
@@ -566,12 +579,16 @@ impl Sweeper {
                         Checked::Passed(mint) => return self.record_mint(part, mint).await,
                         Checked::NotYet => {}
                         Checked::Refused(why) => {
-                            let first = self
-                                .mint_lookup
-                                .lock()
-                                .unwrap()
-                                .refused
-                                .insert((part.id, tx));
+                            let first = {
+                                let mut m = self.mint_lookup.lock().unwrap();
+                                m.problem.insert(
+                                    part.id,
+                                    format!(
+                                        "{tx} used the nonce but its mint does not pass: {why}"
+                                    ),
+                                );
+                                m.refused.insert((part.id, tx))
+                            };
                             if first {
                                 error!(
                                     "[{}] {tx} used the nonce of part {} of deposit {} but its mint does not pass: {why}",
@@ -617,6 +634,13 @@ impl Sweeper {
         let now = self.now_secs();
         let (since, warn_now) = {
             let mut m = self.mint_lookup.lock().unwrap();
+            m.problem.insert(
+                part.id,
+                format!(
+                    "nonce {} is used on {} but no mint that passes was found between block {} and the detection height {height}",
+                    want.nonce, part.params.destination, part.dest_head
+                ),
+            );
             let since = *m.missing_since.entry(part.id).or_insert(now);
             let due = now >= since + MISSING_WARN_AFTER_SECS
                 && m.missing_warned

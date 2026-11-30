@@ -8,16 +8,18 @@
 //! `TokenMinterV2.sol`, `src/TokenMinter.sol`, `src/messages/v2/MessageV2.sol`,
 //! `BurnMessageV2.sol`): the function and event signatures, the `indexed`
 //! flags, and the byte offsets. Items that are **not** from those sources are
-//! marked `UNVERIFIED` where they appear (the ERC-20 events of USDC itself, in
-//! particular). The deployed contracts are checked by the fork test of T-005-11.
+//! marked where they appear (the ERC-20 events of USDC itself, in particular).
+//! The deployed contracts are checked by the read-only fork test of T-005-11
+//! (`cctp_fork_tests.rs`).
 
 use alloy::primitives::{Address, Bytes, B256, U256};
 use alloy::sol;
 
 sol! {
-    /// The token. `Mint` and `Burn` are Circle's FiatToken events; UNVERIFIED
-    /// here (the repository's sources are the CCTP contracts, not USDC's), and
-    /// nothing in evmhot depends on them.
+    /// The token. `Mint` and `Burn` are Circle's FiatToken events, not from
+    /// the CCTP sources; their layouts and their place in the burn and mint
+    /// receipts were checked on mainnet by the fork test (T-005-11). Nothing
+    /// in evmhot depends on them.
     interface IErc20 {
         function approve(address spender, uint256 value) returns (bool);
         function allowance(address owner, address spender) view returns (uint256);
@@ -104,11 +106,12 @@ sol! {
     }
 }
 
-/// `MessageV2`'s version for V2 messages. UNVERIFIED as a value: the contract
-/// takes `version` as a constructor argument; Circle's deployments use 1.
+/// `MessageV2`'s version for V2 messages. The contract takes `version` as a
+/// constructor argument; the Base deployment's messages carry 1 (fork test,
+/// T-005-11).
 pub const MESSAGE_VERSION: u32 = 1;
-/// `messageBodyVersion` of the burn message. UNVERIFIED as a value (constructor
-/// argument; deployments use 1).
+/// `messageBodyVersion` of the burn message (a constructor argument); the Base
+/// deployment's burn bodies carry 1 (fork test, T-005-11).
 pub const BURN_BODY_VERSION: u32 = 1;
 /// `FinalityThresholds.sol`.
 pub const FINALITY_THRESHOLD_FINALIZED: u32 = 2000;

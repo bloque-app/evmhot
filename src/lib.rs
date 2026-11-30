@@ -18,6 +18,9 @@ pub mod traits;
 mod wallet;
 mod webhook;
 
+// F-005 T-005-11: read-only, against mainnet; `#[ignore]`d.
+#[cfg(test)]
+mod cctp_fork_tests;
 #[cfg(test)]
 mod e2e_tests;
 // Setup hooks (reorgs, endpoint overrides, funding) wait for the tasks that use them.

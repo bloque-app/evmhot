@@ -742,10 +742,13 @@ async fn req_sw_18_the_stub_answers_each_mode() {
         iris.messages(6, burn).await.unwrap(),
         MessagesAnswer::Pending
     );
-    // Circle's documented error body.
+    // The body the real API gave for an unindexed transaction (T-005-11).
     assert_eq!(
         iris.http_get_messages(6, burn),
-        (404, r#"{"code":404,"message":"Not found."}"#.into())
+        (
+            404,
+            r#"{"error":"Message not found for provided parameters"}"#.into()
+        )
     );
 
     iris.set_mode(IrisMode::EmptyList);

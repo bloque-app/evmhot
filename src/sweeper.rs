@@ -8,6 +8,8 @@ mod mint_leg;
 mod relay_leg;
 #[path = "sweeper_swept.rs"]
 mod swept_leg;
+#[path = "sweeper_unminted.rs"]
+mod unminted_leg;
 
 pub use relay_leg::{check_relayer_mnemonics, relay_destinations, Relayer};
 
@@ -88,6 +90,9 @@ pub struct Sweeper {
     /// When a `burned` deposit's settlement last logged why it was held back,
     /// by deposit and reason (`sweeper_swept.rs`): at most hourly. In memory.
     settle_holds: std::sync::Mutex<HashMap<(String, &'static str), std::time::Instant>>,
+    /// The parts `cctp_unminted` is open for, and when it was last raised
+    /// (`REQ-SW-18`, `sweeper_unminted.rs`). In memory.
+    unminted: std::sync::Mutex<unminted_leg::Unminted>,
     /// Test-only: the `eth_getCode` reads of the sender check made so far.
     #[cfg(test)]
     code_reads: std::sync::atomic::AtomicU64,
@@ -209,6 +214,7 @@ impl Sweeper {
             relayer: None,
             relay_memory: std::sync::Mutex::new(relay_leg::RelayMemory::default()),
             settle_holds: std::sync::Mutex::new(HashMap::new()),
+            unminted: std::sync::Mutex::new(unminted_leg::Unminted::default()),
             #[cfg(test)]
             code_reads: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -373,6 +379,14 @@ impl Sweeper {
         if let Err(e) = self.settle_minted_deposits().await {
             warn!(
                 "[{}] settling minted deposits failed: {:?}",
+                self.chain.name, e
+            );
+        }
+        // REQ-SW-18, REQ-OB-4: a part in flight an hour after its burn was
+        // accepted, with no passed mint, raises `cctp_unminted`, then hourly.
+        if let Err(e) = self.raise_unminted().await {
+            warn!(
+                "[{}] the cctp_unminted check failed: {:?}",
                 self.chain.name, e
             );
         }
@@ -2295,6 +2309,43 @@ pub(crate) mod cctp_leg_for_tests {
             BurnVerdict::Accepted(_) => Ok(()),
             BurnVerdict::Review(why) => Err(why),
             BurnVerdict::Reverted => Err("reverted".into()),
+        }
+    }
+
+    /// The accepted burn's record, else why not.
+    pub(crate) fn accepted(
+        receipt: &alloy::rpc::types::TransactionReceipt,
+        want: &Expect,
+        accepted_at: u64,
+    ) -> Result<crate::db::BurnRecord, String> {
+        match evaluate_burn_receipt(receipt, want, accepted_at) {
+            BurnVerdict::Accepted(r) => Ok(r),
+            BurnVerdict::Review(why) => Err(why),
+            BurnVerdict::Reverted => Err("reverted".into()),
+        }
+    }
+
+    /// The sweeper's own pre-burn reads (`REQ-SW-16`): the reads, the source
+    /// transmitter and the destination messenger; else why not.
+    pub(crate) async fn pre_burn_reads(
+        src: &alloy::providers::RootProvider<alloy::transports::BoxTransport>,
+        dest: &alloy::providers::RootProvider<alloy::transports::BoxTransport>,
+        token: alloy::primitives::Address,
+        cctp: &crate::config::CctpBurnTarget,
+        max: Option<alloy::primitives::U256>,
+    ) -> Result<
+        (
+            crate::cctp::PreBurnReads,
+            alloy::primitives::Address,
+            alloy::primitives::B256,
+        ),
+        String,
+    > {
+        match super::cctp_leg::read_cctp(src, Some(dest), token, cctp, max).await {
+            super::cctp_leg::PassReads::Read(r) => {
+                Ok((r.pre, r.source_transmitter, r.destination_messenger))
+            }
+            other => Err(format!("{other:?}")),
         }
     }
 }

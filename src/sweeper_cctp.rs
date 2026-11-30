@@ -207,6 +207,152 @@ async fn read<C: SolCall>(
     }
 }
 
+/// The pre-burn reads of `REQ-SW-16` for one token, from the source network
+/// (`src`) and the target's destination (`dest`; none is a transport
+/// failure). Also run, read-only, against the deployed contracts by the fork
+/// test (`cctp_fork_tests.rs`).
+pub(super) async fn read_cctp(
+    src: &RootProvider<BoxTransport>,
+    dest: Option<&RootProvider<BoxTransport>>,
+    token: Address,
+    cctp: &CctpBurnTarget,
+    max: Option<U256>,
+) -> PassReads {
+    read_cctp_or_err(src, dest, token, cctp, max)
+        .await
+        .unwrap_or_else(ReadErr::into_pass_reads)
+}
+
+async fn read_cctp_or_err(
+    src: &RootProvider<BoxTransport>,
+    dest: Option<&RootProvider<BoxTransport>>,
+    token: Address,
+    cctp: &CctpBurnTarget,
+    max: Option<U256>,
+) -> std::result::Result<PassReads, ReadErr> {
+    let messenger = cctp.token_messenger;
+    let source_transmitter = read(
+        src,
+        messenger,
+        ITokenMessengerV2::localMessageTransmitterCall {},
+        "the messenger's localMessageTransmitter",
+    )
+    .await?
+    ._0;
+    let source_local_domain = read(
+        src,
+        source_transmitter,
+        IMessageTransmitterV2::localDomainCall {},
+        "the source transmitter's localDomain",
+    )
+    .await?
+    ._0;
+    let local_minter = read(
+        src,
+        messenger,
+        ITokenMessengerV2::localMinterCall {},
+        "the messenger's localMinter",
+    )
+    .await?
+    ._0;
+    let burn_limit = if local_minter.is_zero() {
+        U256::ZERO
+    } else {
+        read(
+            src,
+            local_minter,
+            ITokenMinterV2::burnLimitsPerMessageCall { token },
+            "the minter's burnLimitsPerMessage",
+        )
+        .await?
+        ._0
+    };
+    let destination_messenger = read(
+        src,
+        messenger,
+        ITokenMessengerV2::remoteTokenMessengersCall {
+            domain: cctp.destination_domain,
+        },
+        "the messenger's remoteTokenMessengers",
+    )
+    .await?
+    ._0;
+    // The fee for the largest part: the fee grows with the amount, so a
+    // check at `max` holds for every part (and with `max_fee` 0, any fee
+    // above zero fails at every amount alike).
+    let min_fee = match read(
+        src,
+        messenger,
+        ITokenMessengerV2::getMinFeeAmountCall {
+            amount: max.unwrap_or(U256::MAX),
+        },
+        "the messenger's getMinFeeAmount",
+    )
+    .await
+    {
+        Ok(fee) => MinFee::Amount(fee._0),
+        // A messenger without a fee switch reverts: a zero fee.
+        Err(ReadErr::Reverted(_)) => MinFee::Reverted,
+        Err(e) => return Err(e),
+    };
+
+    let dest = dest.ok_or_else(|| {
+        ReadErr::Transport(format!(
+            "no RPC provider for the destination {}",
+            cctp.destination
+        ))
+    })?;
+    let destination_local_domain = read(
+        dest,
+        cctp.message_transmitter,
+        IMessageTransmitterV2::localDomainCall {},
+        "the destination transmitter's localDomain",
+    )
+    .await?
+    ._0;
+    if destination_messenger.is_zero() {
+        return Ok(PassReads::Unreadable(format!(
+            "the messenger names no remote messenger for domain {}",
+            cctp.destination_domain
+        )));
+    }
+    let destination_minter = read(
+        dest,
+        bytes32_to_address(destination_messenger),
+        ITokenMessengerV2::localMinterCall {},
+        "the destination messenger's localMinter",
+    )
+    .await?
+    ._0;
+    let destination_local_token = if destination_minter.is_zero() {
+        Address::ZERO
+    } else {
+        read(
+            dest,
+            destination_minter,
+            ITokenMinterV2::getLocalTokenCall {
+                remoteDomain: cctp.source_domain,
+                remoteToken: address_to_bytes32(token),
+            },
+            "the destination minter's getLocalToken",
+        )
+        .await?
+        ._0
+    };
+    Ok(PassReads::Read(Box::new(Reads {
+        pre: PreBurnReads {
+            source_local_domain,
+            destination_local_domain,
+            local_minter,
+            burn_limit,
+            destination_local_token,
+            min_fee,
+        },
+        source_transmitter,
+        destination_messenger,
+    })))
+}
+
 /// What a deposit routed to `cctp_burn` has committed to parts.
 struct Committed {
     /// What is left to burn: the amount minus every part not abandoned (and
@@ -692,145 +838,21 @@ impl Sweeper {
             return cached.clone();
         }
         let reads = match (Address::from_str(token), target.cctp.as_ref()) {
-            (Ok(token), Some(cctp)) => match self.read_cctp(token, cctp, target.max).await {
-                Ok(reads) => reads,
-                Err(e) => e.into_pass_reads(),
-            },
+            (Ok(token), Some(cctp)) => {
+                read_cctp(
+                    &self.provider,
+                    self.destinations.get(&cctp.destination),
+                    token,
+                    cctp,
+                    target.max,
+                )
+                .await
+            }
             (Err(e), _) => PassReads::Unreadable(format!("token address {token}: {e}")),
             (_, None) => PassReads::Unreadable(format!("token {token}'s target is not cctp_burn")),
         };
         self.pass_reads.lock().unwrap().insert(key, reads.clone());
         reads
-    }
-
-    async fn read_cctp(
-        &self,
-        token: Address,
-        cctp: &CctpBurnTarget,
-        max: Option<U256>,
-    ) -> std::result::Result<PassReads, ReadErr> {
-        let src = &self.provider;
-        let messenger = cctp.token_messenger;
-        let source_transmitter = read(
-            src,
-            messenger,
-            ITokenMessengerV2::localMessageTransmitterCall {},
-            "the messenger's localMessageTransmitter",
-        )
-        .await?
-        ._0;
-        let source_local_domain = read(
-            src,
-            source_transmitter,
-            IMessageTransmitterV2::localDomainCall {},
-            "the source transmitter's localDomain",
-        )
-        .await?
-        ._0;
-        let local_minter = read(
-            src,
-            messenger,
-            ITokenMessengerV2::localMinterCall {},
-            "the messenger's localMinter",
-        )
-        .await?
-        ._0;
-        let burn_limit = if local_minter.is_zero() {
-            U256::ZERO
-        } else {
-            read(
-                src,
-                local_minter,
-                ITokenMinterV2::burnLimitsPerMessageCall { token },
-                "the minter's burnLimitsPerMessage",
-            )
-            .await?
-            ._0
-        };
-        let destination_messenger = read(
-            src,
-            messenger,
-            ITokenMessengerV2::remoteTokenMessengersCall {
-                domain: cctp.destination_domain,
-            },
-            "the messenger's remoteTokenMessengers",
-        )
-        .await?
-        ._0;
-        // The fee for the largest part: the fee grows with the amount, so a
-        // check at `max` holds for every part (and with `max_fee` 0, any fee
-        // above zero fails at every amount alike).
-        let min_fee = match read(
-            src,
-            messenger,
-            ITokenMessengerV2::getMinFeeAmountCall {
-                amount: max.unwrap_or(U256::MAX),
-            },
-            "the messenger's getMinFeeAmount",
-        )
-        .await
-        {
-            Ok(fee) => MinFee::Amount(fee._0),
-            // A messenger without a fee switch reverts: a zero fee.
-            Err(ReadErr::Reverted(_)) => MinFee::Reverted,
-            Err(e) => return Err(e),
-        };
-
-        let dest = self.destinations.get(&cctp.destination).ok_or_else(|| {
-            ReadErr::Transport(format!(
-                "no RPC provider for the destination {}",
-                cctp.destination
-            ))
-        })?;
-        let destination_local_domain = read(
-            dest,
-            cctp.message_transmitter,
-            IMessageTransmitterV2::localDomainCall {},
-            "the destination transmitter's localDomain",
-        )
-        .await?
-        ._0;
-        if destination_messenger.is_zero() {
-            return Ok(PassReads::Unreadable(format!(
-                "the messenger names no remote messenger for domain {}",
-                cctp.destination_domain
-            )));
-        }
-        let destination_minter = read(
-            dest,
-            bytes32_to_address(destination_messenger),
-            ITokenMessengerV2::localMinterCall {},
-            "the destination messenger's localMinter",
-        )
-        .await?
-        ._0;
-        let destination_local_token = if destination_minter.is_zero() {
-            Address::ZERO
-        } else {
-            read(
-                dest,
-                destination_minter,
-                ITokenMinterV2::getLocalTokenCall {
-                    remoteDomain: cctp.source_domain,
-                    remoteToken: address_to_bytes32(token),
-                },
-                "the destination minter's getLocalToken",
-            )
-            .await?
-            ._0
-        };
-        Ok(PassReads::Read(Box::new(Reads {
-            pre: PreBurnReads {
-                source_local_domain,
-                destination_local_domain,
-                local_minter,
-                burn_limit,
-                destination_local_token,
-                min_fee,
-            },
-            source_transmitter,
-            destination_messenger,
-        })))
     }
 
     /// Raises `cctp_config` when burns on a token stop (and when the reason

@@ -29,12 +29,14 @@
 //!   the request (the example nonce is decimal). The new attestation is read
 //!   with the `GET` again. Eligibility is not documented beyond "pre-finality".
 //!
-//! **UNVERIFIED** (plan.md's list): whether a transaction the API has not
-//! indexed answers 404 or an empty list (both read as pending here); how a 429
-//! looks; whether re-attestation also renews the `expirationBlock` of an
-//! expired standard (2000) message. The reviewer's reading of the reattest page
-//! is that it covers pre-finality messages only, so an expired standard message
-//! may not be renewable at all.
+//! **Seen on the real API, 30 Nov 2026** (T-005-11, plan.md): a transaction
+//! it has not indexed answers `404` with `{"error": "Message not found for
+//! provided parameters"}` (any 404 is read as pending, whatever its body; an
+//! empty list is too, though it was not seen). A standard (2000) message's
+//! `expirationBlock` is `"0"`, so it never expires and is never re-attested
+//! here. `destinationMintTxHash` is also given for a message that was not
+//! forwarded. A `decodedCctpXMessageBody` field (null) is ignored.
+//! **UNVERIFIED:** how a 429 looks.
 //!
 //! **Fail-safe.** A pending answer carries no message, no nonce and no decoded
 //! field: `usedNonces[0]` is set at initialisation, so a relayer that took a
@@ -427,6 +429,17 @@ mod tests {
     fn req_sw_18_a_404_and_an_empty_list_are_both_pending() {
         assert_eq!(
             parse_messages_response(404, r#"{"code":404,"message":"Not found."}"#, 6, TX).unwrap(),
+            MessagesAnswer::Pending
+        );
+        // What the real API answered for an unindexed transaction (T-005-11).
+        assert_eq!(
+            parse_messages_response(
+                404,
+                r#"{"error":"Message not found for provided parameters"}"#,
+                6,
+                TX
+            )
+            .unwrap(),
             MessagesAnswer::Pending
         );
         assert_eq!(
