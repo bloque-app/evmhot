@@ -272,6 +272,7 @@ impl Sweeper {
         // REQ-SW-16: the pre-burn reads are made once per pass.
         self.pass_reads.lock().unwrap().clear();
         self.refresh_tokens_with_parts().await?;
+        self.prune_sender_unchecked().await?;
         self.recheck_review_gone().await?;
         let chain_name = self.chain.name.clone();
         let (erc20, native, open) = {

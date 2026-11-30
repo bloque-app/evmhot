@@ -32,7 +32,9 @@
 - T-005-11 `cctp_unminted`, then a read-only fork test against the deployed contracts; settle the unverified points
   in `plan.md`.
 - T-005-12 Rollout gate: consumers confirm 1.1.0. Then a test deposit on Base in the test environment (the owner
-  sends it), then production on the owner's yes.
+  sends it), then production on the owner's yes. The two Base RPC URLs must be different providers: the load-time
+  check compares URL strings only, so two URLs that reach the same node (a trailing slash, a key or a vhost apart)
+  defeat the sender check's independence.
   T-005-05 is done (parts count as paid; the `burned` state), but the gate stands: no production configuration
   may carry a `cctp_burn` target until it is passed, and the sender check, the mint and `deposit_swept` 1.1.0
   (T-005-06 to T-005-10) come first.

@@ -202,6 +202,10 @@ allowed_token_addresses = ["{dest_token}"]
 
     /// A detected deposit, with its tokens at the address or not.
     fn deposit_funded(&self, user: &str, n: u64, amount: u128, funded: bool) -> String {
+        self.deposit_from(user, n, amount, funded, SENDER)
+    }
+
+    fn deposit_from(&self, user: &str, n: u64, amount: u128, funded: bool, from: &str) -> String {
         let to = if user == "user_1" {
             self.client
         } else {
@@ -222,7 +226,7 @@ allowed_token_addresses = ["{dest_token}"]
                     amount: amount.to_string(),
                     token_address: self.token().to_string(),
                     token_symbol: "USDC".into(),
-                    from_address: Some(SENDER.into()),
+                    from_address: Some(from.into()),
                 },
                 None,
             )
@@ -1781,4 +1785,62 @@ async fn req_sw_17_the_first_verdict_stands_when_the_code_changes() {
     assert_eq!(w.sender_verdict(&key), Some(SenderVerdict::Empty));
     assert_eq!(w.db.get_review_kind(CHAIN, &key).unwrap(), None);
     assert_eq!(again.code_reads(), 0);
+}
+
+/// REQ-SW-17, REQ-SW-14: a contract-held deposit is counted once in what the
+/// pair owes. A (key sender) and B (contract sender) at one address with a
+/// balance of exactly A + B: B is held as `contract_sender`, A burns in the
+/// same pass, and no `balance_shortfall` is raised.
+#[tokio::test]
+async fn req_sw_17_a_contract_held_deposit_is_not_counted_twice() {
+    const CONTRACT: &str = "0x00000000000000000000000000000000000c0de1";
+    let w = World::new().await;
+    let a = w.deposit("user_1", 1, 5 * USDC);
+    let b = w.deposit_from("user_1", 2, 5 * USDC, true, CONTRACT);
+    let code = alloy::primitives::Bytes::from(vec![0x60, 0x80]);
+    for ep in [&w.sender_a, &w.sender_b] {
+        ep.lock()
+            .unwrap()
+            .code
+            .insert(Address::from_str(CONTRACT).unwrap(), code.clone());
+    }
+    let messenger = w.messenger();
+    w.src
+        .lock()
+        .unwrap()
+        .set_allowance(w.client, messenger, U256::MAX);
+    let sweeper = w.burner();
+    w.pass(&sweeper).await;
+    assert_eq!(
+        w.db.get_review_kind(CHAIN, &b).unwrap().as_deref(),
+        Some("contract_sender")
+    );
+    assert_eq!(w.db.get_review_kind(CHAIN, &a).unwrap(), None);
+    assert_eq!(w.status(&a), "detected");
+    let intent = w.open_intent("user_1").expect("A's burn is sent");
+    assert_eq!(intent.keys, vec![a.clone()]);
+}
+
+/// REQ-SW-17: a deposit that leaves without a verdict drops its unchecked
+/// spell, so one that returns starts its hour anew.
+#[tokio::test]
+async fn req_sw_17_an_unchecked_spell_is_pruned_when_the_deposit_leaves() {
+    let w = World::new().await;
+    let key = w.deposit("user_1", 1, 5 * USDC);
+    w.sender_b
+        .lock()
+        .unwrap()
+        .fail
+        .insert("eth_getCode".into(), (-32000, "down".into()));
+    let sweeper = w.burner();
+    w.pass(&sweeper).await;
+    assert!(sweeper.has_sender_unchecked(&key));
+    w.db.mark_erc20_deposits_needs_review_for_keys(
+        CHAIN,
+        std::slice::from_ref(&key),
+        "sweep_review",
+    )
+    .unwrap();
+    w.pass(&sweeper).await;
+    assert!(!sweeper.has_sender_unchecked(&key));
 }

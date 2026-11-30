@@ -46,6 +46,7 @@ use alloy::rpc::types::{TransactionReceipt, TransactionRequest};
 use alloy::sol_types::{SolCall, SolEvent};
 use alloy::transports::{BoxTransport, RpcError, TransportError};
 use anyhow::{anyhow, Result};
+use std::collections::HashSet;
 use std::str::FromStr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, error, info, warn};
@@ -578,6 +579,34 @@ impl Sweeper {
         Ok(va)
     }
 
+    /// Drops the unchecked spells of deposits no longer detected (failed, in
+    /// review, swept, burned), so a deposit that returns starts its hour anew.
+    /// One read of the detected deposits, and only while a spell is open.
+    pub(super) async fn prune_sender_unchecked(&self) -> Result<()> {
+        if self.sender_unchecked.lock().unwrap().is_empty() {
+            return Ok(());
+        }
+        let c = self.chain.name.clone();
+        let detected: HashSet<String> = self
+            .db
+            .blocking(move |db| db.get_detected_erc20_deposits(&c))
+            .await?
+            .into_iter()
+            .map(|d| d.key)
+            .collect();
+        self.sender_unchecked
+            .lock()
+            .unwrap()
+            .retain(|key, _| detected.contains(key));
+        Ok(())
+    }
+
+    /// Test-only: whether a deposit has an open unchecked spell.
+    #[cfg(test)]
+    pub(crate) fn has_sender_unchecked(&self, key: &str) -> bool {
+        self.sender_unchecked.lock().unwrap().contains_key(key)
+    }
+
     /// No verdict this pass: raises `sender_unchecked` once the spell is an hour
     /// old, then hourly.
     fn note_sender_unchecked(&self, key: &str, why: &str) {
@@ -959,7 +988,7 @@ impl Sweeper {
         self.abandon_closed_burning_parts(&keys).await?;
 
         // 1. A per_transfer target needs each deposit's sender (REQ-SW-15).
-        let (live, no_sender): (Vec<Erc20Deposit>, Vec<Erc20Deposit>) =
+        let (mut live, no_sender): (Vec<Erc20Deposit>, Vec<Erc20Deposit>) =
             deposits.into_iter().partition(|d| d.from_address.is_some());
         if !no_sender.is_empty() {
             let keys: Vec<String> = no_sender.iter().map(|d| d.key.clone()).collect();
@@ -981,10 +1010,12 @@ impl Sweeper {
             return Ok(Outcome::Idle);
         }
         // 2b. The sender check (REQ-SW-17), decided once per deposit and stored:
-        // a contract sender goes to a person (contract_sender), and no verdict
-        // means no burn this pass. A deposit not cleared still counts in what
-        // the pair owes (REQ-SW-14).
+        // a contract sender goes to a person (contract_sender) and leaves this
+        // pass's plan (the blocked read of step 4 counts it once), and no verdict
+        // means no burn this pass. A deposit not cleared, still detected, counts
+        // in what the pair owes (REQ-SW-14).
         let mut cleared = vec![false; live.len()];
+        let mut held = vec![false; live.len()];
         for (i, deposit) in live.iter().enumerate() {
             if committed[i].owed.is_zero() {
                 continue;
@@ -999,17 +1030,35 @@ impl Sweeper {
                         false,
                     )
                     .await?;
+                    held[i] = true;
                 }
                 None => {}
             }
         }
-        if !cleared.iter().any(|c| *c) {
-            return Ok(Outcome::Idle);
-        }
-        // 3. The pre-burn reads, once per pass, and their check.
+        let mut idx = 0;
+        live.retain(|_| {
+            idx += 1;
+            !held[idx - 1]
+        });
+        let mut idx = 0;
+        committed.retain(|_| {
+            idx += 1;
+            !held[idx - 1]
+        });
+        let mut idx = 0;
+        cleared.retain(|_| {
+            idx += 1;
+            !held[idx - 1]
+        });
+        // 3. The pre-burn reads, once per pass, and their check. Made before the
+        // return below, so `cctp_config` is raised and cleared even while every
+        // deposit waits for its sender verdict.
         let reads = self.cctp_reads(&token_str, &target).await;
         let verdict = reads.verdict(&cctp, target.max.unwrap_or(U256::MAX));
         self.note_cctp_verdict(&token_str, &verdict);
+        if !cleared.iter().any(|c| *c) {
+            return Ok(Outcome::Idle);
+        }
         match &verdict {
             PreBurnVerdict::Agrees => {}
             PreBurnVerdict::SkipPass(why) => {
