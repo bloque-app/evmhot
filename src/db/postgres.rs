@@ -735,6 +735,12 @@ impl PostgresBackend {
                 &[&chain],
             )?
             .get(0);
+        let erc20_burned: i64 = client
+            .query_one(
+                "SELECT COUNT(*) FROM erc20_deposits WHERE chain = $1 AND status = 'burned'",
+                &[&chain],
+            )?
+            .get(0);
         Ok(DepositQueueCounts {
             native_detected: native_detected as u64,
             native_failed: native_failed as u64,
@@ -742,6 +748,7 @@ impl PostgresBackend {
             erc20_detected: erc20_detected as u64,
             erc20_failed: erc20_failed as u64,
             erc20_needs_review: erc20_needs_review as u64,
+            erc20_burned: erc20_burned as u64,
         })
     }
 
@@ -1528,6 +1535,35 @@ impl PostgresBackend {
             &[&chain, &tx_hash, &log_index],
         )?;
         Ok(row.and_then(|r| r.get::<_, Option<String>>(0)))
+    }
+
+    pub fn get_erc20_deposit_status(&self, chain: &str, local_key: &str) -> Result<Option<String>> {
+        let (tx_hash, log_index) = parse_local_key(local_key)?;
+        let mut guard = self.conn()?;
+        let row = guard.client().query_opt(
+            "SELECT status FROM erc20_deposits
+             WHERE chain = $1 AND tx_hash = $2 AND log_index = $3",
+            &[&chain, &tx_hash, &log_index],
+        )?;
+        Ok(row.map(|r| r.get::<_, String>(0)))
+    }
+
+    pub fn mark_erc20_deposit_burned(&self, chain: &str, local_key: &str) -> Result<bool> {
+        let (tx_hash, log_index) = parse_local_key(local_key)?;
+        let mut guard = self.conn()?;
+        let n = guard.client().execute(
+            "UPDATE erc20_deposits SET status = 'burned'
+             WHERE chain = $1 AND tx_hash = $2 AND log_index = $3
+               AND status = 'detected'
+                   AND EXISTS (SELECT 1 FROM cctp_parts p
+                               WHERE p.chain = $1 AND p.deposit_key = $4
+                                 AND p.state IN ('burned', 'attested', 'minted'))
+                   AND NOT EXISTS (SELECT 1 FROM cctp_parts p
+                                   WHERE p.chain = $1 AND p.deposit_key = $4
+                                     AND p.state IN ('burning', 'landed'))",
+            &[&chain, &tx_hash, &log_index, &local_key],
+        )?;
+        Ok(n == 1)
     }
 
     pub fn get_deposit_from_address(&self, chain: &str, tx_hash: &str) -> Result<Option<String>> {

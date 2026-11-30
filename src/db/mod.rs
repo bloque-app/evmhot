@@ -48,6 +48,9 @@ pub struct DepositQueueCounts {
     pub erc20_failed: u64,
     /// Token deposits an operator must look at (`needs_review`).
     pub erc20_needs_review: u64,
+    /// Token deposits burned over CCTP and waiting for their mints
+    /// (`burned`, amendment 0008 A2).
+    pub erc20_burned: u64,
 }
 
 impl DepositQueueCounts {
@@ -58,6 +61,7 @@ impl DepositQueueCounts {
             || self.erc20_detected > 0
             || self.erc20_failed > 0
             || self.erc20_needs_review > 0
+            || self.erc20_burned > 0
     }
 }
 
@@ -795,6 +799,32 @@ impl Db {
         }
     }
 
+    /// Every part of these deposits (any state), oldest first, in one read.
+    pub fn cctp_parts_for_deposits(
+        &self,
+        chain: &str,
+        deposit_keys: &[String],
+    ) -> Result<Vec<CctpPart>> {
+        if deposit_keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.cctp_parts_for_deposits(chain, deposit_keys),
+            DbInner::Postgres(p) => p.cctp_parts_for_deposits(chain, deposit_keys),
+        }
+    }
+
+    /// The tokens (lowercased) of a network's deposits that have a part not
+    /// abandoned, through each deposit's stored route (a part is only ever
+    /// created after its deposit's route is stored). One read; it tells the
+    /// sweeper which tokens can have parts at all.
+    pub fn tokens_with_cctp_parts(&self, chain: &str) -> Result<Vec<String>> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.tokens_with_cctp_parts(chain),
+            DbInner::Postgres(p) => p.tokens_with_cctp_parts(chain),
+        }
+    }
+
     /// Every part of a deposit (any state), oldest first.
     pub fn cctp_parts_for_deposit(&self, chain: &str, deposit_key: &str) -> Result<Vec<CctpPart>> {
         match self.inner.as_ref() {
@@ -1138,6 +1168,28 @@ impl Db {
         match self.inner.as_ref() {
             DbInner::Sqlite(s) => s.mark_erc20_deposits_needs_review_for_keys(chain, keys, kind),
             DbInner::Postgres(p) => p.mark_erc20_deposits_needs_review_for_keys(chain, keys, kind),
+        }
+    }
+
+    /// A token deposit's status: `detected`, `swept`, `failed`, `needs_review`,
+    /// or `burned` (amendment 0008 A2).
+    pub fn get_erc20_deposit_status(&self, chain: &str, local_key: &str) -> Result<Option<String>> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.get_erc20_deposit_status(chain, local_key),
+            DbInner::Postgres(p) => p.get_erc20_deposit_status(chain, local_key),
+        }
+    }
+
+    /// `detected` -> `burned` (amendment 0008 A2, `REQ-SW-16`): nothing is left
+    /// to burn and every part not abandoned is in flight or minted. The store
+    /// checks the parts itself: none `burning` or `landed`, at least one burned,
+    /// attested or minted. The caller checks that the parts cover the amount.
+    /// A burned deposit is not planned again; only its mints settle it. False
+    /// when the deposit is not `detected` or its parts do not allow it.
+    pub fn mark_erc20_deposit_burned(&self, chain: &str, local_key: &str) -> Result<bool> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.mark_erc20_deposit_burned(chain, local_key),
+            DbInner::Postgres(p) => p.mark_erc20_deposit_burned(chain, local_key),
         }
     }
 

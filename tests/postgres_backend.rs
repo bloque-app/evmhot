@@ -2126,6 +2126,78 @@ mod f005 {
             RouteChange::Kept
         );
         assert_eq!(db.committed_cctp_deposits(None, None).unwrap().len(), 2);
+        // A landed part, or a burning one, never makes a deposit `burned`.
+        assert!(!db.mark_erc20_deposit_burned("base", &key3).unwrap());
+        assert!(!db.mark_erc20_deposit_burned("base", &key2).unwrap());
+
+        // Amendment 0008 A2: parts in flight, nothing left to burn: `burned`, once,
+        // and still committed until its mints settle it.
+        let key4 = usdc_deposit(db, "0xburned", 3);
+        db.fix_deposit_route("base", &key4, BASE_USDC, &reserve)
+            .unwrap();
+        assert!(
+            !db.mark_erc20_deposit_burned("base", &key4).unwrap(),
+            "no part"
+        );
+        let i4 = burn_intent(db, &key4, 0, 16);
+        let p4 = db.create_cctp_part(&new_part(&key4, 0, i4)).unwrap();
+        assert!(db.mark_cctp_part_burned(p4, &burn()).unwrap());
+        assert_eq!(
+            db.get_erc20_deposit_status("base", &key4)
+                .unwrap()
+                .as_deref(),
+            Some("detected")
+        );
+        assert!(db.mark_erc20_deposit_burned("base", &key4).unwrap());
+        assert!(
+            !db.mark_erc20_deposit_burned("base", &key4).unwrap(),
+            "once"
+        );
+        assert_eq!(
+            db.get_erc20_deposit_status("base", &key4)
+                .unwrap()
+                .as_deref(),
+            Some("burned")
+        );
+        assert!(!db
+            .get_detected_erc20_deposits("base")
+            .unwrap()
+            .iter()
+            .any(|d| d.key == key4));
+        assert!(db
+            .committed_cctp_deposits(None, None)
+            .unwrap()
+            .iter()
+            .any(|d| d.deposit_key == key4));
+        // One read for several deposits' parts; the tokens that have parts.
+        let batch = db
+            .cctp_parts_for_deposits("base", &[key3.clone(), key4.clone(), "0xnone:9".into()])
+            .unwrap();
+        assert_eq!(
+            batch.iter().map(|p| p.id).collect::<Vec<_>>(),
+            [pl, p4],
+            "oldest first"
+        );
+        assert!(db.cctp_parts_for_deposits("base", &[]).unwrap().is_empty());
+        assert_eq!(
+            db.tokens_with_cctp_parts("base").unwrap(),
+            [BASE_USDC.to_lowercase()]
+        );
+        assert!(db.tokens_with_cctp_parts("polygon").unwrap().is_empty());
+        // No other path moves a burned deposit: not to review, failed or swept.
+        let keys4 = std::slice::from_ref(&key4);
+        db.mark_erc20_deposits_needs_review_for_keys("base", keys4, "sweep_review")
+            .unwrap();
+        db.mark_erc20_deposits_failed_for_keys("base", keys4)
+            .unwrap();
+        db.mark_erc20_deposits_swept_for_keys("base", keys4)
+            .unwrap();
+        assert_eq!(
+            db.get_erc20_deposit_status("base", &key4)
+                .unwrap()
+                .as_deref(),
+            Some("burned")
+        );
     }
 
     /// REQ-SW-18: relay intents never change their part; one open per destination.

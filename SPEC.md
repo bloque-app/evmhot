@@ -183,7 +183,7 @@ One process. For each configured network it runs a **monitor** and a **sweeper**
 - `REQ-SW-3` A token deposit whose address holds a zero balance of the token is retried for 10 passes and then marked
   swept with no sweep transaction. Native deposits have no such rule. It applies only to a group with no recorded sweep
   and no intent other than a failed, dropped or closed-by-operator one; when it settles a deposit whose keys have any
-  intent history it raises `settled_without_sweep` (amendment 0004). **(not built, amendment 0008)** It never applies to a deposit with a
+  intent history it raises `settled_without_sweep` (amendment 0004). (Amendment 0008.) It never applies to a deposit with a
   `cctp_burn` part in flight (`REQ-SW-16`).
 - `REQ-SW-4` A sweep that fails with a funding error waits for the faucet and is retried. A token sweep that fails
   otherwise counts the failure; after 5 consecutive failures, or at once on a decoding error, the deposit is recorded as
@@ -238,7 +238,7 @@ One process. For each configured network it runs a **monitor** and a **sweeper**
   deposit above the target's maximum is split evenly into parts of `ceil(remaining / ceil(remaining / max))`, all for
   that deposit. A `per_transfer` target MUST be refused at load if its minimum is above the token's detection minimum,
   if `2 * min > max + 1` (a part could fall below the minimum), or if it also declares `per_sender`. bezent's Safe is a
-  `per_transfer` target (R13). (Amendment 0004.) **(not built, amendment 0008)** A `cctp_burn` part in flight counts as paid in what a
+  `per_transfer` target (R13). (Amendment 0004.) (Amendment 0008.) A `cctp_burn` part in flight counts as paid in what a
   deposit is owed (`REQ-SW-16`).
 
 ### 6.6 Sweep intents and review (amendment 0004)
@@ -262,7 +262,7 @@ One process. For each configured network it runs a **monitor** and a **sweeper**
   plus what deposits in review or failed on the pair are still owed (`balance_shortfall`; a sweep is never capped); or
   when such a deposit has no recorded sender (`no_sender`). For a whole-balance target, any deposit on the
   (address, token) pair in `needs_review` or `failed` blocks the pair (`pair_blocked`); for `REQ-SW-12` and
-  `REQ-SW-15` targets their amounts are reserved instead. **(not built, amendment 0008)** The reservation counts `cctp_burn` parts in
+  `REQ-SW-15` targets their amounts are reserved instead. (Amendment 0008.) The reservation counts `cctp_burn` parts in
   flight as paid.
 
 ### 6.5 The sweep coordinate (amendment 0001)

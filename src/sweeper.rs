@@ -46,6 +46,13 @@ pub struct Sweeper {
     pass_reads: std::sync::Mutex<HashMap<String, cctp_leg::PassReads>>,
     /// The `cctp_config` spell per token: what was raised, and when.
     cctp_config_raised: std::sync::Mutex<HashMap<String, (String, std::time::Instant)>>,
+    /// Tokens (lowercased) whose deposits have a `cctp_burn` part not abandoned,
+    /// read once per pass. With the tokens whose target is `cctp_burn`, the only
+    /// ones whose deposits' parts are read: a plain token's never are.
+    tokens_with_parts: std::sync::Mutex<HashSet<String>>,
+    /// Test-only: how many per-deposit reads of `cctp_parts` the sweeper made.
+    #[cfg(test)]
+    parts_reads: std::sync::atomic::AtomicU64,
 }
 
 /// Where a test may stop a pass, as if the process died there.
@@ -151,6 +158,9 @@ impl Sweeper {
             destinations: HashMap::new(),
             pass_reads: std::sync::Mutex::new(HashMap::new()),
             cctp_config_raised: std::sync::Mutex::new(HashMap::new()),
+            tokens_with_parts: std::sync::Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            parts_reads: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -217,13 +227,14 @@ impl Sweeper {
             Ok(counts) => {
                 if counts.has_pending() {
                     info!(
-                        "[{}] Sweeper queue ({reason}): native detected={}, native failed={}, erc20 detected={}, erc20 failed={}, erc20 needs_review={}",
+                        "[{}] Sweeper queue ({reason}): native detected={}, native failed={}, erc20 detected={}, erc20 failed={}, erc20 needs_review={}, erc20 burned={}",
                         self.chain.name,
                         counts.native_detected,
                         counts.native_failed,
                         counts.erc20_detected,
                         counts.erc20_failed,
-                        counts.erc20_needs_review
+                        counts.erc20_needs_review,
+                        counts.erc20_burned
                     );
                 }
             }
@@ -239,6 +250,7 @@ impl Sweeper {
     async fn process_deposits(&self) -> Result<()> {
         // REQ-SW-16: the pre-burn reads are made once per pass.
         self.pass_reads.lock().unwrap().clear();
+        self.refresh_tokens_with_parts().await?;
         self.recheck_review_gone().await?;
         let chain_name = self.chain.name.clone();
         let (erc20, native, open) = {
@@ -386,7 +398,16 @@ impl Sweeper {
             } else {
                 (None, token_target)
             };
-            if route != Some(Route::CctpBurn) && self.deposit_has_part(&deposit.key).await? {
+            if route == Some(Route::CctpBurn) && self.mark_burned_if_covered(&deposit).await? {
+                // Amendment 0008 A2: nothing left to burn and its parts in
+                // flight: `burned`. It leaves the plan, and no `deposit_swept` is
+                // sent until every part's mint passes (T-005-07 to T-005-10).
+                continue;
+            }
+            if route != Some(Route::CctpBurn)
+                && self.may_have_parts(&deposit.token_address)
+                && self.deposit_has_part(&deposit.key).await?
+            {
                 // INV-5: a deposit with a cctp_burn part (burning, or burned and
                 // not yet minted) is planned by the source leg only, whatever the
                 // configuration now says. REQ-SW-19 refuses such a change at load.
@@ -1569,7 +1590,13 @@ impl Sweeper {
             let could_have_moved = history
                 .iter()
                 .any(|(st, _)| st != "failed" && st != "dropped" && st != "closed_by_operator");
-            if token_balance.is_zero() && !owed_mode && !could_have_moved {
+            // REQ-SW-3 never applies to a deposit with a cctp_burn part in flight
+            // (REQ-SW-16): its funds left in a burn, not into nothing. The guard
+            // in `process_address` keeps such deposits out of this path already;
+            // this is defence in depth, read only for a token that can have parts.
+            let has_parts = self.may_have_parts(&first.token_address)
+                && !self.live_parts_of(&keys).await?.is_empty();
+            if token_balance.is_zero() && !owed_mode && !could_have_moved && !has_parts {
                 let retry_count = {
                     let chain_name = self.chain.name.clone();
                     let key = first.key.clone();
@@ -1869,17 +1896,28 @@ impl Sweeper {
 
     /// What a group still owes: its deposits' amounts minus the sweeps already
     /// recorded for them (`per_sender` only; whole-balance sweeps use the balance).
+    ///
+    /// A `cctp_burn` part counts as paid in every state but `abandoned`
+    /// (`REQ-SW-15`, `REQ-SW-16`): burning, burned, attested, minted, and
+    /// `landed` (a burn that left the address and failed its check, INV-5). So
+    /// does it in the `REQ-SW-14` reservation, which sums this for the deposits
+    /// waiting for a person. A transfer route's deposit has no parts.
+    // T-005-08: when a minted part's mint is recorded as the deposit's sweep, the
+    // part must stop counting here, or its amount is paid twice.
     async fn remaining_owed(&self, group: &[Erc20Deposit]) -> Result<U256> {
         let keys: Vec<String> = group.iter().map(|d| d.key.clone()).collect();
         let mut owed = U256::ZERO;
         for deposit in group {
             owed += U256::from_str(&deposit.amount)?;
         }
-        let mut swept = U256::ZERO;
+        let mut paid = U256::ZERO;
         for record in self.recorded_sweeps(&keys).await? {
-            swept += U256::from_str(&record.sweep_amount)?;
+            paid += U256::from_str(&record.sweep_amount)?;
         }
-        Ok(owed.saturating_sub(swept))
+        if group.iter().any(|d| self.may_have_parts(&d.token_address)) {
+            paid += self.parts_paid(&keys).await?;
+        }
+        Ok(owed.saturating_sub(paid))
     }
 
     /// Distinct sweeps recorded against any deposit of the group.
