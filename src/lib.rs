@@ -32,6 +32,8 @@ mod gapscan_tests;
 #[cfg(test)]
 mod prop_tests;
 #[cfg(test)]
+mod sweep_cctp_tests;
+#[cfg(test)]
 mod sweep_tests;
 #[cfg(test)]
 mod test_support;
@@ -416,7 +418,7 @@ impl HotWalletService {
                 monitor.run().await;
             });
 
-            let sweeper = Sweeper::new(
+            let mut sweeper = Sweeper::new(
                 ctx.cfg.clone(),
                 Arc::clone(&self.webhook_deliverer),
                 self.db.clone(),
@@ -424,6 +426,17 @@ impl HotWalletService {
                 ctx.provider.clone(),
                 Arc::clone(&ctx.faucet),
             );
+            // REQ-SW-16: a cctp_burn target's pre-burn reads and the head recorded
+            // on each burn read its destination network.
+            for target in ctx.cfg.token_targets.values() {
+                if let Some(cctp) = &target.cctp {
+                    if let Some(dest) = self.chains.iter().find(|c| c.cfg.name == cctp.destination)
+                    {
+                        sweeper =
+                            sweeper.with_destination(&cctp.destination, dest.provider.clone());
+                    }
+                }
+            }
             let chain_name = ctx.cfg.name.clone();
             tokio::spawn(async move {
                 tracing::info!("[{chain_name}] Starting Sweeper");

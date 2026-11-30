@@ -329,6 +329,28 @@ impl CctpChain {
         self.code.insert(a, code);
     }
 
+    /// An allowance already on chain (an earlier approval, or one to a
+    /// messenger the configuration no longer names). For the sweeper's tests.
+    pub fn set_allowance(&mut self, owner: Address, spender: Address, value: U256) {
+        self.everywhere(|s| {
+            s.allowance.insert((owner, spender), value);
+        });
+    }
+
+    /// Rewrites a mined transaction's logs, so its receipt shows something
+    /// other than what ran (a contract that emits differently from its
+    /// source, say). For the sweeper's receipt-check tests. False when the
+    /// transaction is not mined.
+    pub fn tamper_logs(&mut self, hash: B256, f: impl FnOnce(&mut Vec<RawLog>)) -> bool {
+        for b in &mut self.blocks {
+            if let Some(t) = b.txs.iter_mut().find(|t| t.tx.hash == hash) {
+                f(&mut t.logs);
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn set_burn_limit(&mut self, token: Address, limit: U256) {
         self.burn_limits.insert(token, limit);
     }

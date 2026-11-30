@@ -76,6 +76,10 @@ pub enum CctpMismatch {
         min_fee: U256,
         max_fee: U256,
     },
+    /// A read the check needs answered, but not with a value: the contract
+    /// reverted, or returned nothing decodable (no contract at a configured
+    /// address, say). Unlike a transport failure, that is the chain's answer.
+    Unreadable(String),
 }
 
 impl fmt::Display for CctpMismatch {
@@ -104,6 +108,7 @@ impl fmt::Display for CctpMismatch {
             Self::MinFeeAboveMaxFee { min_fee, max_fee } => {
                 write!(f, "the minimum fee {min_fee} is above max_fee {max_fee}")
             }
+            Self::Unreadable(what) => write!(f, "unreadable: {what}"),
         }
     }
 }

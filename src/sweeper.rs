@@ -1,8 +1,11 @@
+#[path = "sweeper_cctp.rs"]
+mod cctp_leg;
+
 use crate::{
     config::{next_sweep_part, ChainConfig, SweepTarget, TargetKind},
     db::{
         Db, Erc20Deposit, Erc20Settlement, IntentTx, NativeSettlement, NewSweepIntent, OutboxEntry,
-        SweepIntent, SweepRecord,
+        Route, SweepIntent, SweepRecord,
     },
     faucet::Faucet,
     wallet::Wallet,
@@ -16,7 +19,7 @@ use alloy::rpc::types::{TransactionReceipt, TransactionRequest};
 use alloy::sol_types::SolCall;
 use alloy::transports::BoxTransport;
 use anyhow::Result;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,6 +39,13 @@ pub struct Sweeper {
     crash_at: std::sync::Mutex<Option<CrashPoint>>,
     /// Waiting passes after which an unmined sweep raises `sweep_stuck`.
     stuck_after_passes: std::sync::atomic::AtomicU64,
+    /// `cctp_burn` destinations' providers, by network name: the pre-burn reads
+    /// and the head recorded on a burn read them (`REQ-SW-16`).
+    destinations: HashMap<String, RootProvider<BoxTransport>>,
+    /// The pre-burn reads of this pass, by token (`REQ-SW-16`: cached for a pass).
+    pass_reads: std::sync::Mutex<HashMap<String, cctp_leg::PassReads>>,
+    /// The `cctp_config` spell per token: what was raised, and when.
+    cctp_config_raised: std::sync::Mutex<HashMap<String, (String, std::time::Instant)>>,
 }
 
 /// Where a test may stop a pass, as if the process died there.
@@ -136,7 +146,16 @@ impl Sweeper {
             #[cfg(test)]
             crash_at: std::sync::Mutex::new(None),
             stuck_after_passes: std::sync::atomic::AtomicU64::new(0),
+            destinations: HashMap::new(),
+            pass_reads: std::sync::Mutex::new(HashMap::new()),
+            cctp_config_raised: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The provider of a `cctp_burn` target's destination network.
+    pub fn with_destination(mut self, name: &str, provider: RootProvider<BoxTransport>) -> Self {
+        self.destinations.insert(name.to_string(), provider);
+        self
     }
 
     fn stuck_after(&self) -> u64 {
@@ -216,6 +235,8 @@ impl Sweeper {
     }
 
     async fn process_deposits(&self) -> Result<()> {
+        // REQ-SW-16: the pre-burn reads are made once per pass.
+        self.pass_reads.lock().unwrap().clear();
         self.recheck_review_gone().await?;
         let chain_name = self.chain.name.clone();
         let (erc20, native, open) = {
@@ -261,7 +282,7 @@ impl Sweeper {
     /// One address, one pass: resolve its open intent, and only if there is none
     /// left plan at most one new send (an ERC-20 part or the native coin).
     async fn process_address(&self, reg: &str) -> Result<()> {
-        let (derivation_index, address_str, _webhook_url) = {
+        let (derivation_index, address_str, webhook_url) = {
             let r = reg.to_string();
             self.db
                 .blocking(move |db| db.get_account_by_id(&r))
@@ -330,7 +351,9 @@ impl Sweeper {
         let signer = self.wallet.get_signer(derivation_index)?;
         let wallet = alloy::network::EthereumWallet::from(signer);
 
-        let mut pairs: Vec<Vec<Erc20Deposit>> = Vec::new();
+        // Each token's deposits, grouped by where they go, in the order their
+        // first deposit arrived.
+        let mut plans: Vec<Plan> = Vec::new();
         for deposit in erc20 {
             if !self.chain.is_token_allowed(&deposit.token_address) {
                 info!(
@@ -340,43 +363,136 @@ impl Sweeper {
                 self.fail_keys(std::slice::from_ref(&deposit.key)).await?;
                 continue;
             }
-            if self.chain.target_for_token(&deposit.token_address).kind == TargetKind::CctpBurn {
-                // REQ-SW-16 is not built in the sweeper yet (F-005 T-005-04): a
-                // cctp_burn target is detected and notified, and nothing moves.
-                info!(
-                    "[{}] Holding ERC20 deposit {} (token {} target is cctp_burn, not built in the sweeper)",
-                    self.chain.name, deposit.key, deposit.token_address
+            let token_target = self.chain.target_for_token(&deposit.token_address);
+            // REQ-SW-2, REQ-SW-19: a cctp_burn token's deposit goes where its
+            // stored route says, or, while none is stored, where its
+            // registration routes now. Nothing is stored here: a route is
+            // stored only when a sweep is planned, never for a held deposit.
+            let (route, target) = if token_target.kind == TargetKind::CctpBurn {
+                let (c, k, url) = (
+                    self.chain.name.clone(),
+                    deposit.key.clone(),
+                    webhook_url.clone(),
+                );
+                let t = token_target.clone();
+                self.db
+                    .blocking(move |db| {
+                        crate::cctp_routes::release_deposit_target(db, &c, &k, &t, &url)
+                            .map(|(route, target)| (route, target.clone()))
+                    })
+                    .await?
+            } else {
+                (None, token_target)
+            };
+            if route != Some(Route::CctpBurn) && self.deposit_has_part(&deposit.key).await? {
+                // INV-5: a deposit with a cctp_burn part (burning, or burned and
+                // not yet minted) is planned by the source leg only, whatever the
+                // configuration now says. REQ-SW-19 refuses such a change at load.
+                warn!(
+                    "[{}] ERC20 deposit {} has a cctp_burn part but routes to {} now; not planned",
+                    self.chain.name,
+                    deposit.key,
+                    route.map_or("its token's target", |r| r.as_str())
                 );
                 continue;
             }
-            if self.chain.target_for_token(&deposit.token_address).kind == TargetKind::Hold {
+            if target.kind == TargetKind::Hold {
                 // REQ-SW-6: detected and notified, never swept; a later change of
-                // the target's kind releases it.
+                // the target's kind releases it. Under a cctp_burn target this is
+                // `others = "hold"`, and no route is stored (REQ-SW-19).
                 info!(
-                    "[{}] Holding ERC20 deposit {} (token {} target is hold)",
-                    self.chain.name, deposit.key, deposit.token_address
+                    "[{}] Holding ERC20 deposit {} (token {} target is hold{})",
+                    self.chain.name,
+                    deposit.key,
+                    deposit.token_address,
+                    if route.is_some() { ", via others" } else { "" }
                 );
                 continue;
             }
             let token = deposit.token_address.to_lowercase();
-            match pairs
+            match plans
                 .iter_mut()
-                .find(|p| p[0].token_address.to_lowercase() == token)
+                .find(|p| p.token == token && p.route == route)
             {
-                Some(pair) => pair.push(deposit),
-                None => pairs.push(vec![deposit]),
+                Some(plan) => plan.deposits.push(deposit),
+                None => plans.push(Plan {
+                    token,
+                    route,
+                    target,
+                    deposits: vec![deposit],
+                }),
             }
         }
 
         // Tokens first, in the order their deposits arrived, then the native
         // coin. The first send ends the pass for this address: a long split of
         // one token holds back the address's other tokens and its native sweep.
-        for pair in pairs {
-            if self
-                .plan_pair(reg, &address_str, address, &wallet, pair)
-                .await?
-                == Outcome::Sent
-            {
+        for plan in &plans {
+            let outcome = match plan.route {
+                Some(Route::CctpBurn) => {
+                    // Deposits of the same token on the others route (only after
+                    // a change of `clients`) keep their funds reserved.
+                    let others: Vec<Erc20Deposit> = plans
+                        .iter()
+                        .filter(|p| p.token == plan.token && p.route == Some(Route::Others))
+                        .flat_map(|p| p.deposits.clone())
+                        .collect();
+                    self.plan_cctp(
+                        reg,
+                        &address_str,
+                        address,
+                        &wallet,
+                        &webhook_url,
+                        plan.deposits.clone(),
+                        &others,
+                    )
+                    .await?
+                }
+                Some(Route::Others) => {
+                    let whole_balance = !(plan.target.per_sender || plan.target.per_transfer);
+                    let burning = plans
+                        .iter()
+                        .any(|p| p.token == plan.token && p.route == Some(Route::CctpBurn));
+                    if whole_balance && burning {
+                        // A whole-balance sweep would take the burn route's funds.
+                        warn!(
+                            "[{}] {} deposit(s) of {} route to others, a whole-balance target, while \
+                             others of the address route to cctp_burn: not swept",
+                            self.chain.name,
+                            plan.deposits.len(),
+                            plan.token
+                        );
+                        continue;
+                    }
+                    if !self
+                        .store_others_routes(&webhook_url, &plan.deposits)
+                        .await?
+                    {
+                        continue;
+                    }
+                    self.plan_pair(
+                        reg,
+                        &address_str,
+                        address,
+                        &wallet,
+                        &plan.target,
+                        plan.deposits.clone(),
+                    )
+                    .await?
+                }
+                None => {
+                    self.plan_pair(
+                        reg,
+                        &address_str,
+                        address,
+                        &wallet,
+                        &plan.target,
+                        plan.deposits.clone(),
+                    )
+                    .await?
+                }
+            };
+            if outcome == Outcome::Sent {
                 return Ok(());
             }
         }
@@ -431,17 +547,25 @@ impl Sweeper {
     }
 
     async fn recheck_one_gone(&self, intent: &SweepIntent, block: Option<u64>) -> Result<()> {
-        let Some((tx, receipt)) = self.find_receipt(intent).await? else {
-            // `gone_block` is when the review began (set with the state).
-            if let Some(block) = block {
-                if block.saturating_sub(intent.gone_block) >= GONE_WATCH_BLOCKS {
-                    let id = intent.id;
-                    self.db
-                        .blocking(move |db| db.move_sweep_intent(id, "review_gone", "review"))
-                        .await?;
+        let (tx, receipt) = match self.find_final_receipt(intent).await? {
+            Found::Receipt(tx, receipt) => (tx, receipt),
+            // A burn or approval receipt above the detection height waits.
+            Found::NotFinal => return Ok(()),
+            Found::None => {
+                // `gone_block` is when the review began (set with the state).
+                if let Some(block) = block {
+                    if block.saturating_sub(intent.gone_block) >= GONE_WATCH_BLOCKS {
+                        let id = intent.id;
+                        self.db
+                            .blocking(move |db| db.move_sweep_intent(id, "review_gone", "review"))
+                            .await?;
+                        // The review is final: a burn part of it stops counting
+                        // as committed (it never showed a receipt).
+                        self.abandon_burn_part(intent).await?;
+                    }
                 }
+                return Ok(());
             }
-            return Ok(());
         };
         let address = Address::from_str(&intent.address)?;
         warn!(
@@ -488,6 +612,7 @@ impl Sweeper {
                 .filter(|i| (i.token_address == NATIVE_TOKEN) == native)
             {
                 let address = Address::from_str(&intent.address)?;
+                let kind = cctp_leg::kind(&intent);
                 for tx in intent.txs.iter().rev() {
                     let hash = alloy::primitives::TxHash::from_str(&tx.hash)?;
                     let Some(receipt) = self.provider.get_transaction_receipt(hash).await? else {
@@ -495,6 +620,20 @@ impl Sweeper {
                     };
                     if !receipt.inner.status() {
                         continue; // reverted: nothing moved
+                    }
+                    match kind {
+                        // An approval moves no deposit's funds.
+                        Some(cctp_leg::CctpKind::Approve) => continue,
+                        // A burn that landed moved them, whatever its check said: an
+                        // operator looks at the chain and the part first (INV-5).
+                        Some(cctp_leg::CctpKind::Burn) => {
+                            return Ok(RetryGate::Refused(format!(
+                                "cctp_burn burn {} landed on chain; check the chain and its part \
+                                 before retrying",
+                                tx.hash
+                            )));
+                        }
+                        None => {}
                     }
                     if native {
                         // Native deposits carry no coordinate to check.
@@ -561,11 +700,12 @@ impl Sweeper {
         address_str: &str,
         address: Address,
         wallet: &alloy::network::EthereumWallet,
+        target: &SweepTarget,
         pair: Vec<Erc20Deposit>,
     ) -> Result<Outcome> {
         let first = &pair[0];
         let first_token = first.token_address.clone();
-        let target = self.chain.target_for_token(&first.token_address);
+        let target = target.clone();
         // per_sender and per_transfer sweep what a group is owed, not the balance.
         let owed_mode = target.per_sender || target.per_transfer;
         let token_address = Address::from_str(&first.token_address)?;
@@ -807,12 +947,44 @@ impl Sweeper {
         amount: &str,
         target: &str,
     ) -> Result<i64> {
+        self.create_intent_in_group(
+            reg,
+            address_str,
+            token,
+            keys,
+            part_index,
+            amount,
+            target,
+            None,
+        )
+        .await
+    }
+
+    /// `create_intent`, with what kind of `cctp_burn` transaction it is (an
+    /// approval or a burn) named in its group key.
+    #[allow(clippy::too_many_arguments)]
+    async fn create_intent_in_group(
+        &self,
+        reg: &str,
+        address_str: &str,
+        token: &str,
+        keys: &[String],
+        part_index: u64,
+        amount: &str,
+        target: &str,
+        cctp: Option<cctp_leg::CctpKind>,
+    ) -> Result<i64> {
+        let mut group_key = format!("{reg}|{}", token.to_lowercase());
+        if let Some(kind) = cctp {
+            group_key.push('|');
+            group_key.push_str(kind.group());
+        }
         let new = NewSweepIntent {
             chain: self.chain.name.clone(),
             account_id: reg.to_string(),
             address: address_str.to_lowercase(),
             token_address: token.to_string(),
-            group_key: format!("{reg}|{}", token.to_lowercase()),
+            group_key,
             keys: keys.to_vec(),
             part_index,
             amount: amount.to_string(),
@@ -949,12 +1121,21 @@ impl Sweeper {
                 self.chain.name, intent.id
             );
             self.finish_intent(intent.id, "dropped").await?;
+            // A burn never signed never happened.
+            self.abandon_burn_part(intent).await?;
             return Ok(Resolution::Done);
         }
-        if let Some((tx, receipt)) = self.find_receipt(intent).await? {
-            self.apply_receipt(intent, &tx, &receipt, address_str, address)
-                .await?;
-            return Ok(Resolution::Done);
+        match self.find_final_receipt(intent).await? {
+            Found::Receipt(tx, receipt) => {
+                self.apply_receipt(intent, &tx, &receipt, address_str, address)
+                    .await?;
+                return Ok(Resolution::Done);
+            }
+            // REQ-SW-16: a burn or approval mined above the detection height is
+            // not acted on, a revert included; the intent stays open and is not
+            // sent again while its transaction is mined.
+            Found::NotFinal => return Ok(Resolution::Open),
+            Found::None => {}
         }
         let nonce = intent
             .nonce
@@ -966,10 +1147,14 @@ impl Sweeper {
             // The nonce is used and none of our hashes has a receipt. Receipt
             // indexing can lag the nonce: look again, and only after a second
             // pass conclude that something outside evmhot used this key.
-            if let Some((tx, receipt)) = self.find_receipt(intent).await? {
-                self.apply_receipt(intent, &tx, &receipt, address_str, address)
-                    .await?;
-                return Ok(Resolution::Done);
+            match self.find_final_receipt(intent).await? {
+                Found::Receipt(tx, receipt) => {
+                    self.apply_receipt(intent, &tx, &receipt, address_str, address)
+                        .await?;
+                    return Ok(Resolution::Done);
+                }
+                Found::NotFinal => return Ok(Resolution::Open),
+                Found::None => {}
             }
             // Judge by elapsed blocks, not passes: the node that answers for the
             // nonce can be ahead of the one that answers for receipts.
@@ -1103,6 +1288,36 @@ impl Sweeper {
         Ok(None)
     }
 
+    /// `find_receipt`, gated for the source leg of a `cctp_burn` sweep: a burn's
+    /// or an approval's receipt, a revert included, is acted on only once its
+    /// block is at or below the detection height (`REQ-SW-16`, §7). A transfer's
+    /// receipt is taken as it comes.
+    async fn find_final_receipt(&self, intent: &SweepIntent) -> Result<Found> {
+        let Some((tx, receipt)) = self.find_receipt(intent).await? else {
+            return Ok(Found::None);
+        };
+        if cctp_leg::kind(intent).is_some() {
+            let height = self.detection_height().await?;
+            match receipt.block_number {
+                Some(block) if block <= height => {}
+                _ => {
+                    debug!(
+                        "[{}] {} is mined above the detection height {height}; waiting",
+                        self.chain.name, tx.hash
+                    );
+                    return Ok(Found::NotFinal);
+                }
+            }
+        }
+        Ok(Found::Receipt(tx, Box::new(receipt)))
+    }
+
+    /// The detection height (`REQ-DT-7`): the newest block minus the offset.
+    async fn detection_height(&self) -> Result<u64> {
+        let head = self.provider.get_block_number().await?;
+        Ok(head.saturating_sub(self.chain.block_offset_from_head))
+    }
+
     async fn apply_receipt(
         &self,
         intent: &SweepIntent,
@@ -1111,6 +1326,11 @@ impl Sweeper {
         address_str: &str,
         address: Address,
     ) -> Result<bool> {
+        if let Some(kind) = cctp_leg::kind(intent) {
+            return self
+                .apply_cctp_receipt(intent, kind, tx, receipt, address)
+                .await;
+        }
         if intent.token_address == NATIVE_TOKEN {
             if !receipt.inner.status() {
                 // Reverted: the deposits stay detected and are planned again.
@@ -1312,7 +1532,7 @@ impl Sweeper {
         if sweepable.is_zero() {
             if !recorded.is_empty() {
                 // Nothing left owed and sweeps are on record: settle by them.
-                self.finish_group(from_address_str, group).await?;
+                self.finish_group(from_address_str, target, group).await?;
                 return Ok(Outcome::Idle);
             }
             // REQ-SW-3 applies only to a group with no sweep on record and no
@@ -1616,10 +1836,15 @@ impl Sweeper {
         if keys.is_empty() {
             return Ok(());
         }
-        let chain_name = self.chain.name.clone();
-        self.db
-            .blocking(move |db| db.mark_erc20_deposits_failed_for_keys(&chain_name, &keys))
-            .await
+        {
+            let (chain_name, keys) = (self.chain.name.clone(), keys.clone());
+            self.db
+                .blocking(move |db| db.mark_erc20_deposits_failed_for_keys(&chain_name, &keys))
+                .await?;
+        }
+        // A failed deposit's burning parts whose burn intent is closed stop
+        // counting as committed (only a crash between the two writes leaves one).
+        self.abandon_closed_burning_parts(&keys).await
     }
 
     /// What a group still owes: its deposits' amounts minus the sweeps already
@@ -1663,12 +1888,12 @@ impl Sweeper {
     async fn build_settlements(
         &self,
         from_address_str: &str,
+        target: &SweepTarget,
         group: &[Erc20Deposit],
         extra: Option<(&[String], &SweepRecord)>,
     ) -> Result<Vec<Erc20Settlement>> {
         let first = &group[0];
         let registration_id = &first.account_id;
-        let target = self.chain.target_for_token(&first.token_address);
         let webhook_url = {
             let reg_id = registration_id.clone();
             self.db
@@ -1746,9 +1971,14 @@ impl Sweeper {
     }
 
     /// Settles a group from its recorded sweeps alone (nothing left owed).
-    async fn finish_group(&self, from_address_str: &str, group: &[Erc20Deposit]) -> Result<()> {
+    async fn finish_group(
+        &self,
+        from_address_str: &str,
+        target: &SweepTarget,
+        group: &[Erc20Deposit],
+    ) -> Result<()> {
         let settlements = self
-            .build_settlements(from_address_str, group, None)
+            .build_settlements(from_address_str, target, group, None)
             .await?;
         if settlements.is_empty() {
             return Err(anyhow::anyhow!(
@@ -1820,6 +2050,36 @@ impl Sweeper {
     }
 }
 
+/// The burn receipt check, for the source leg's tests.
+#[cfg(test)]
+pub(crate) mod cctp_leg_for_tests {
+    pub(crate) use super::cctp_leg::BurnExpectations as Expect;
+    use super::cctp_leg::{evaluate_burn_receipt, BurnVerdict};
+
+    /// `Ok` when the receipt passes, else why not.
+    pub(crate) fn evaluate(
+        receipt: &alloy::rpc::types::TransactionReceipt,
+        want: &Expect,
+    ) -> Result<(), String> {
+        match evaluate_burn_receipt(receipt, want, 0) {
+            BurnVerdict::Accepted(_) => Ok(()),
+            BurnVerdict::Review(why) => Err(why),
+            BurnVerdict::Reverted => Err("reverted".into()),
+        }
+    }
+}
+
+/// An address's deposits of one token that go the same way this pass.
+struct Plan {
+    /// Lowercased token contract.
+    token: String,
+    /// `None` when the token's target is not `cctp_burn`.
+    route: Option<Route>,
+    /// Where they go: the token's target, or its `others`.
+    target: SweepTarget,
+    deposits: Vec<Erc20Deposit>,
+}
+
 /// An address's pass: whether a transaction was sent for it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Outcome {
@@ -1836,6 +2096,15 @@ pub(crate) enum RetryGate {
     Settled(String),
     /// A sweep landed but is not what was planned: no retry.
     Refused(String),
+}
+
+/// What the receipts of an intent's transactions say.
+enum Found {
+    /// None of them has a receipt.
+    None,
+    /// A burn's or approval's receipt, above the detection height.
+    NotFinal,
+    Receipt(IntentTx, Box<TransactionReceipt>),
 }
 
 /// Whether an intent is still waiting.

@@ -1846,6 +1846,7 @@ mod f005 {
             block_number: 41,
             block_hash: "0xburnblock".to_string(),
             accepted_at: 1_700_000_000,
+            message: "0xburnmessage".to_string(),
         }
     }
 

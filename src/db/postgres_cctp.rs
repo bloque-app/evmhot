@@ -17,7 +17,8 @@ const PART_COLUMNS: &str =
     source_domain, destination_domain, attestation_url, min_finality_threshold, max_fee,
     burn_tx_hash, burn_block_number, burn_block_hash, burned_at,
     message, message_hash, nonce, expiration_block, attestation, reattestations,
-    mint_tx_hash, mint_block_number, mint_block_hash, mint_log_index, mint_amount";
+    mint_tx_hash, mint_block_number, mint_block_hash, mint_log_index, mint_amount,
+    burn_message";
 
 const RELAY_COLUMNS: &str =
     "id, chain, part_id, relayer, state, tx_hash, nonce, raw_tx, txs, passes, gone_block";
@@ -30,6 +31,7 @@ fn part_from_row(r: &Row) -> Result<CctpPart> {
         block_number: r.get::<_, i64>(19) as u64,
         block_hash: r.get(20),
         accepted_at: r.get::<_, i64>(21) as u64,
+        message: r.get::<_, Option<String>>(33).unwrap_or_default(),
     });
     let message: Option<String> = r.get(22);
     let attestation = message.map(|message| AttestationRecord {
@@ -283,7 +285,7 @@ impl PostgresBackend {
         let n = guard.client().execute(
             "UPDATE cctp_parts
              SET state = 'burned', burn_tx_hash = $2, burn_block_number = $3,
-                 burn_block_hash = $4, burned_at = $5
+                 burn_block_hash = $4, burned_at = $5, burn_message = $6
              WHERE id = $1 AND state = 'burning'",
             &[
                 &id,
@@ -291,6 +293,7 @@ impl PostgresBackend {
                 &(burn.block_number as i64),
                 &burn.block_hash,
                 &(burn.accepted_at as i64),
+                &burn.message,
             ],
         )?;
         Ok(n == 1)

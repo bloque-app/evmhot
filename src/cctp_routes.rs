@@ -24,6 +24,37 @@ pub fn wanted_route(token_target: &SweepTarget, registration_url: &str) -> Optio
     })
 }
 
+/// What detection logs about a deposit of a `cctp_burn` token (`REQ-SW-19`): the
+/// route its registration takes and why, so a registration that misses the
+/// client list (by a typo, say) shows in the log instead of being held silently.
+/// `None` when the token's target is not `cctp_burn`. The registration's URL is
+/// logged as its client form (origin and path), never with a query.
+pub fn route_log_line(token_target: &SweepTarget, registration_url: &str) -> Option<String> {
+    let cctp = token_target.cctp.as_ref()?;
+    let client = crate::config::ClientUrl::of_registration(registration_url)
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "(not a client URL)".to_string());
+    Some(if token_target.serves_client(registration_url) {
+        format!(
+            "route cctp_burn to {} (registration {client} is a listed client)",
+            cctp.destination
+        )
+    } else {
+        let others = match cctp.others.kind {
+            TargetKind::Hold => "hold".to_string(),
+            _ => format!(
+                "transfer to {}",
+                cctp.others.address.as_deref().unwrap_or("-")
+            ),
+        };
+        format!(
+            "route others ({others}): registration {client} is not among the cctp_burn target's \
+             {} client(s)",
+            cctp.clients.len()
+        )
+    })
+}
+
 /// The target a stored route sends a deposit to, under the current
 /// configuration of its token. `cctp_burn` is the token's target; `others` is
 /// that target's `others`. A token that no longer has a `cctp_burn` target

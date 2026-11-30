@@ -1,0 +1,1154 @@
+//! F-005 T-005-04: the source leg of a `cctp_burn` sweep, driven against the
+//! fake CCTP chain of `fake_cctp.rs` through the sweeper's own RPC path. Each
+//! test names the requirement it verifies. Addresses are the fake's fixtures
+//! and `.invalid` URLs; the mnemonic is the well-known development one.
+
+use crate::cctp_abi::{address_to_bytes32, IErc20, ITokenMessengerV2};
+use crate::config::{parse_chains_toml, ChainConfig};
+use crate::db::{Db, NewErc20Deposit, PartState, Route};
+use crate::fake_cctp::{
+    serve, serve_endpoint, CctpChain, Endpoint, RawLog, ReorgMode, SharedCctp, SharedEndpoint,
+};
+use crate::faucet::Faucet;
+use crate::sweeper::{RetryGate, Sweeper};
+use crate::test_support::{hash32, http_provider_boxed, test_webhook_deliverer, TEST_MNEMONIC};
+use crate::wallet::Wallet;
+use alloy::primitives::{Address, B256, U256};
+use alloy::rpc::types::TransactionReceipt;
+use alloy::sol_types::SolEvent;
+use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+use tempfile::NamedTempFile;
+use wiremock::MockServer;
+
+const CHAIN: &str = "base";
+const CLIENT: &str = "https://client.example.invalid/hooks/reserve";
+const STRANGER: &str = "https://client.example.invalid/hooks/third";
+const SENDER: &str = "0x00000000000000000000000000000000000a11ce";
+const OTHERS_TARGET: &str = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const USDC: u128 = 1_000_000;
+/// The test network's detection height is the head minus this.
+const OFFSET: u64 = 3;
+
+struct World {
+    src: SharedCctp,
+    dst: SharedCctp,
+    src_server: MockServer,
+    dst_server: MockServer,
+    dst_endpoint: SharedEndpoint,
+    db: Db,
+    _db_file: NamedTempFile,
+    /// The deposit address of `user_1`, a listed client.
+    client: Address,
+    /// The deposit address of `user_2`, not a client.
+    stranger: Address,
+    recipient: Address,
+}
+
+impl World {
+    async fn new() -> Self {
+        let (s, d) = CctpChain::pair();
+        let (src, dst) = (s.share(), d.share());
+        let src_server = serve(src.clone()).await;
+        let dst_endpoint: SharedEndpoint = Arc::new(Mutex::new(Endpoint::default()));
+        let dst_server = serve_endpoint(dst.clone(), dst_endpoint.clone()).await;
+        let db_file = NamedTempFile::new().unwrap();
+        let db = Db::new(db_file.path().to_str().unwrap()).unwrap();
+        let wallet = Wallet::new(TEST_MNEMONIC.to_string());
+        let client = wallet.derive_address(0).unwrap();
+        let stranger = wallet.derive_address(1).unwrap();
+        db.register_account("user_1", 0, &client.to_string(), CLIENT)
+            .unwrap();
+        db.register_account("user_2", 1, &stranger.to_string(), STRANGER)
+            .unwrap();
+        // Gas: the fake charges none, but `ensure_gas` reads the balance.
+        for a in [client, stranger] {
+            src.lock().unwrap().fund_native(a, 10u128.pow(18));
+        }
+        Self {
+            src,
+            dst,
+            src_server,
+            dst_server,
+            dst_endpoint,
+            db,
+            _db_file: db_file,
+            client,
+            stranger,
+            recipient: Address::repeat_byte(0x99),
+        }
+    }
+
+    fn token(&self) -> Address {
+        self.src.lock().unwrap().dep.token
+    }
+
+    fn messenger(&self) -> Address {
+        self.src.lock().unwrap().dep.messenger
+    }
+
+    fn minter(&self) -> Address {
+        self.src.lock().unwrap().dep.minter
+    }
+
+    /// `chains.toml` with Base's token on a `cctp_burn` target to the fake
+    /// Polygon, `max` 10 USDC, and the given `others`.
+    fn config(&self, others: &str) -> ChainConfig {
+        let (src, dst) = (
+            self.src.lock().unwrap().dep.clone(),
+            self.dst.lock().unwrap().dep.clone(),
+        );
+        let toml = format!(
+            r#"
+[[chains]]
+name = "base"
+chain_id = 8453
+rpc_url = "https://base-a.example.invalid"
+rpc_urls = ["https://base-b.example.invalid"]
+treasury_address = "0x1111111111111111111111111111111111111111"
+faucet_address = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"
+allowed_token_addresses = ["{token}"]
+block_offset_from_head = 20
+min_deposit_default = "1000000"
+
+[chains.token_targets."{token}"]
+kind = "cctp_burn"
+token_messenger = "{messenger}"
+message_transmitter = "{transmitter}"
+destination = "polygon"
+destination_token = "{dest_token}"
+source_domain = 6
+destination_domain = 7
+mint_recipient = "{recipient}"
+attestation_url = "https://attestation.example.invalid"
+clients = ["{CLIENT}"]
+min = "1000000"
+max = "10000000"
+per_transfer = true
+admits_only = true
+others = {others}
+
+[[chains]]
+name = "polygon"
+chain_id = 137
+rpc_url = "https://polygon.example.invalid"
+treasury_address = "0x2222222222222222222222222222222222222222"
+faucet_address = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"
+allowed_token_addresses = ["{dest_token}"]
+"#,
+            token = src.token,
+            messenger = src.messenger,
+            transmitter = dst.transmitter,
+            dest_token = dst.token,
+            recipient = self.recipient,
+        );
+        let mut chain = parse_chains_toml(&toml)
+            .expect("test config loads")
+            .remove(0);
+        // Fewer blocks to bury in the tests than the two-endpoint floor asks for.
+        chain.block_offset_from_head = OFFSET;
+        chain
+    }
+
+    fn sweeper(&self, chain: ChainConfig) -> Sweeper {
+        let provider = http_provider_boxed(&self.src_server.uri());
+        let faucet = Arc::new(
+            Faucet::new(
+                TEST_MNEMONIC.to_string(),
+                provider.clone(),
+                &chain.existential_deposit,
+            )
+            .unwrap(),
+        );
+        Sweeper::new(
+            chain,
+            test_webhook_deliverer(self.db.clone()),
+            self.db.clone(),
+            Wallet::new(TEST_MNEMONIC.to_string()),
+            provider,
+            faucet,
+        )
+        .with_destination("polygon", http_provider_boxed(&self.dst_server.uri()))
+    }
+
+    fn burner(&self) -> Sweeper {
+        self.sweeper(self.config("\"hold\""))
+    }
+
+    /// A detected deposit of `amount` to `user`'s address, funded on chain.
+    fn deposit(&self, user: &str, n: u64, amount: u128) -> String {
+        let to = if user == "user_1" {
+            self.client
+        } else {
+            self.stranger
+        };
+        self.src.lock().unwrap().fund_token(to, amount);
+        let tx = hash32(0xd000 + n);
+        assert!(self
+            .db
+            .record_erc20_deposit_atomic(
+                &NewErc20Deposit {
+                    chain: CHAIN.into(),
+                    tx_hash: tx.clone(),
+                    log_index: 1,
+                    account_id: user.into(),
+                    amount: amount.to_string(),
+                    token_address: self.token().to_string(),
+                    token_symbol: "USDC".into(),
+                    from_address: Some(SENDER.into()),
+                },
+                None,
+            )
+            .unwrap());
+        format!("{tx}:1")
+    }
+
+    async fn pass(&self, sweeper: &Sweeper) {
+        sweeper.process_deposits_once().await.unwrap();
+    }
+
+    fn mine(&self) -> u64 {
+        self.src.lock().unwrap().mine()
+    }
+
+    /// Enough empty blocks that the last mined block is at the detection height.
+    fn bury(&self) {
+        self.src.lock().unwrap().advance(OFFSET);
+    }
+
+    fn nonce(&self, a: Address) -> u64 {
+        self.src.lock().unwrap().nonce_of(a)
+    }
+
+    fn parts(&self, key: &str) -> Vec<crate::db::CctpPart> {
+        self.db.cctp_parts_for_deposit(CHAIN, key).unwrap()
+    }
+
+    fn open_intent(&self, user: &str) -> Option<crate::db::SweepIntent> {
+        self.db.open_sweep_intent(CHAIN, user).unwrap()
+    }
+
+    fn intents_in(&self, state: &str) -> Vec<crate::db::SweepIntent> {
+        self.db.sweep_intents_in_state(CHAIN, state).unwrap()
+    }
+
+    fn detected(&self) -> Vec<String> {
+        self.db
+            .get_detected_erc20_deposits(CHAIN)
+            .unwrap()
+            .into_iter()
+            .map(|d| d.key)
+            .collect()
+    }
+
+    fn swept_webhook(&self, key: &str) -> bool {
+        self.db
+            .get_webhook_delivery(&format!("{CHAIN}:{key}"), "deposit_swept")
+            .unwrap()
+            .is_some()
+    }
+
+    fn allowance(&self, owner: Address, spender: Address) -> U256 {
+        self.src.lock().unwrap().token_allowance(owner, spender)
+    }
+
+    fn balance(&self, a: Address) -> U256 {
+        self.src.lock().unwrap().token_balance(a)
+    }
+
+    /// The newest transaction of the open intent.
+    fn open_tx(&self, user: &str) -> B256 {
+        let intent = self.open_intent(user).expect("an open intent");
+        B256::from_str(&intent.txs.last().unwrap().hash).unwrap()
+    }
+
+    /// Runs the approval and the burn of the next part to acceptance.
+    async fn approve_and_burn(&self, sweeper: &Sweeper) {
+        self.pass(sweeper).await; // approval sent
+        self.mine();
+        self.bury();
+        self.pass(sweeper).await; // approval accepted, burn sent
+        self.mine();
+        self.bury();
+        self.pass(sweeper).await; // burn accepted
+    }
+}
+
+#[derive(Clone, Default)]
+struct LogBuf(Arc<Mutex<Vec<u8>>>);
+impl std::io::Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+    type Writer = LogBuf;
+    fn make_writer(&'a self) -> LogBuf {
+        self.clone()
+    }
+}
+impl LogBuf {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).to_string()
+    }
+}
+
+// ------------------------------------------------------------ approve and burn
+
+/// REQ-SW-16, REQ-SW-13: an allowance below the part gets an approval intent
+/// for the largest amount, then a `depositForBurn` intent with destination
+/// caller zero, `max_fee` 0 and finality 2000, its part recorded `burning`
+/// with the destination head before signing; each receipt is acted on only at
+/// or below the detection height; the accepted burn's part is `burned` with
+/// its `MessageSent` message, and the deposit is never reported swept.
+#[tokio::test]
+async fn req_sw_16_approve_then_burn_each_accepted_at_the_detection_height() {
+    let w = World::new().await;
+    let key = w.deposit("user_1", 1, 5 * USDC);
+    let sweeper = w.burner();
+
+    // Pass 1: no allowance, so an approval of the messenger for the maximum.
+    w.pass(&sweeper).await;
+    let approval = w.open_intent("user_1").expect("approval intent");
+    assert!(approval.group_key.ends_with("|cctp_approve"));
+    assert_eq!(approval.keys, vec![key.clone()]);
+    assert_eq!(approval.amount, U256::MAX.to_string());
+    assert!(w.parts(&key).is_empty(), "an approval has no part");
+    w.mine();
+    let approval_block = w.src.lock().unwrap().head();
+
+    // Mined, but above the detection height: nothing is acted on or sent.
+    for _ in 0..OFFSET - 1 {
+        w.pass(&sweeper).await;
+        assert_eq!(w.open_intent("user_1").unwrap().id, approval.id);
+        w.src.lock().unwrap().advance(1);
+    }
+    assert_eq!(w.nonce(w.client), 1);
+    assert!(w.src.lock().unwrap().head() - approval_block < OFFSET);
+
+    // At the detection height: accepted, and the burn goes out in the same pass.
+    w.src.lock().unwrap().advance(1);
+    let dest_head = w.dst.lock().unwrap().head();
+    w.pass(&sweeper).await;
+    assert_eq!(w.intents_in("succeeded").len(), 1);
+    assert_eq!(w.allowance(w.client, w.messenger()), U256::MAX);
+    let burn = w.open_intent("user_1").expect("burn intent");
+    assert!(burn.group_key.ends_with("|cctp_burn"));
+    assert_eq!(burn.amount, (5 * USDC).to_string());
+    let parts = w.parts(&key);
+    assert_eq!(parts.len(), 1);
+    let part = &parts[0];
+    assert_eq!(
+        (part.state, part.burn_intent_id, part.dest_head),
+        (PartState::Burning, burn.id, dest_head)
+    );
+    assert_eq!(part.params.destination, "polygon");
+    assert_eq!(part.params.max_fee, "0");
+    assert_eq!(part.params.min_finality_threshold, 2000);
+    // The route was stored with the first sweep planned (REQ-SW-19).
+    assert_eq!(
+        w.db.get_deposit_route(CHAIN, &key).unwrap().unwrap().route,
+        Route::CctpBurn
+    );
+
+    // The burn as sent: every argument.
+    let burn_tx = w.open_tx("user_1");
+    w.mine();
+    let logs = w.src.lock().unwrap().tx_logs(burn_tx).unwrap();
+    let ev = logs
+        .iter()
+        .find_map(|l| l.decode::<ITokenMessengerV2::DepositForBurn>())
+        .expect("DepositForBurn");
+    assert_eq!(ev.amount, U256::from(5 * USDC));
+    assert_eq!(ev.depositor, w.client);
+    assert_eq!(ev.mintRecipient, address_to_bytes32(w.recipient));
+    assert_eq!(ev.destinationDomain, 7);
+    assert!(ev.destinationCaller.is_zero());
+    assert_eq!(ev.maxFee, U256::ZERO);
+    assert_eq!(ev.minFinalityThreshold, 2000);
+
+    w.pass(&sweeper).await;
+    assert_eq!(
+        w.parts(&key)[0].state,
+        PartState::Burning,
+        "above the height"
+    );
+    w.bury();
+    w.pass(&sweeper).await;
+    let part = &w.parts(&key)[0];
+    assert_eq!(part.state, PartState::Burned);
+    let record = part.burn.as_ref().unwrap();
+    assert_eq!(record.tx_hash, burn_tx.to_string());
+    let sent = w.src.lock().unwrap().messages_sent(burn_tx);
+    assert_eq!(
+        record.message,
+        alloy::primitives::hex::encode_prefixed(&sent[0])
+    );
+    assert!(w.open_intent("user_1").is_none());
+    assert_eq!(w.balance(w.client), U256::ZERO);
+
+    // Nothing more is sent, and the deposit is never swept or reported.
+    for _ in 0..3 {
+        w.mine();
+        w.pass(&sweeper).await;
+    }
+    assert_eq!(w.nonce(w.client), 2);
+    assert_eq!(w.detected(), vec![key.clone()]);
+    assert!(!w.swept_webhook(&key));
+    assert_eq!(w.db.get_review_kind(CHAIN, &key).unwrap(), None);
+}
+
+/// REQ-SW-16: the allowance is read on chain; one already set means no approval.
+#[tokio::test]
+async fn req_sw_16_an_allowance_already_set_needs_no_approval() {
+    let w = World::new().await;
+    let key = w.deposit("user_1", 1, 5 * USDC);
+    let messenger = w.messenger();
+    w.src
+        .lock()
+        .unwrap()
+        .set_allowance(w.client, messenger, U256::MAX);
+    let sweeper = w.burner();
+    w.pass(&sweeper).await;
+    let burn = w.open_intent("user_1").expect("burn intent");
+    assert!(burn.group_key.ends_with("|cctp_burn"));
+    w.mine();
+    w.bury();
+    w.pass(&sweeper).await;
+    assert_eq!(w.parts(&key)[0].state, PartState::Burned);
+    assert_eq!(w.nonce(w.client), 1, "a burn, no approval");
+}
+
+/// REQ-SW-16: an allowance to another messenger (the one the configuration
+/// named before) does not count: the configured messenger is approved.
+#[tokio::test]
+async fn req_sw_16_a_changed_messenger_is_approved_again() {
+    let w = World::new().await;
+    let key = w.deposit("user_1", 1, 5 * USDC);
+    let old_messenger = Address::repeat_byte(0x0e);
+    w.src
+        .lock()
+        .unwrap()
+        .set_allowance(w.client, old_messenger, U256::MAX);
+    let sweeper = w.burner();
+    w.pass(&sweeper).await;
+    let approval = w.open_intent("user_1").expect("approval intent");
+    assert!(approval.group_key.ends_with("|cctp_approve"));
+    assert_eq!(Address::from_str(&approval.target).unwrap(), w.messenger());
+    w.mine();
+    w.bury();
+    w.pass(&sweeper).await;
+    w.mine();
+    w.bury();
+    w.pass(&sweeper).await;
+    assert_eq!(w.parts(&key)[0].state, PartState::Burned);
+    assert_eq!(w.allowance(w.client, old_messenger), U256::MAX);
+}
+
+/// REQ-SW-15, REQ-SW-16: a deposit above `max` is burned in even parts, one a
+/// pass, each part counted as paid in what is left to burn, with one approval
+/// and no `balance_shortfall`.
+#[tokio::test]
+async fn req_sw_16_a_split_deposit_is_burned_in_parts() {
+    let w = World::new().await;
+    let key = w.deposit("user_1", 1, 25 * USDC);
+    let sweeper = w.burner();
+    // The approval, then the first part; its acceptance sends the second.
+    w.approve_and_burn(&sweeper).await;
+    for _ in 0..2 {
+        w.mine();
+        w.bury();
+        w.pass(&sweeper).await; // a part accepted, the next one sent
+    }
+    let parts = w.parts(&key);
+    let amounts: Vec<u128> = parts.iter().map(|p| p.amount.parse().unwrap()).collect();
+    // ceil(remaining / ceil(remaining / max)), planned again after each part.
+    assert_eq!(amounts, vec![8_333_334, 8_333_333, 8_333_333]);
+    assert_eq!(amounts.iter().sum::<u128>(), 25 * USDC);
+    assert!(parts.iter().all(|p| p.state == PartState::Burned));
+    assert_eq!(
+        parts.iter().map(|p| p.part_index).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    assert_eq!(w.nonce(w.client), 4, "one approval, three burns");
+    assert_eq!(w.balance(w.client), U256::ZERO);
+    assert_eq!(w.db.get_review_kind(CHAIN, &key).unwrap(), None);
+    // Nothing left to burn: nothing more is sent, and it is not swept.
+    for _ in 0..3 {
+        w.pass(&sweeper).await;
+        w.mine();
+    }
+    assert_eq!(w.nonce(w.client), 4);
+    assert!(!w.swept_webhook(&key));
+}
+
+// ------------------------------------------------------------ the receipt check
+
+/// REQ-SW-16, REQ-SW-14: a burn whose receipt lacks the `Transfer` to the minter
+/// goes to `sweep_review`, its part is abandoned, and an operator retry is
+/// refused while the burn's receipt shows it landed.
+#[tokio::test]
+async fn req_sw_16_a_burn_failing_its_check_goes_to_review_and_its_part_is_abandoned() {
+    let w = World::new().await;
+    let key = w.deposit("user_1", 1, 5 * USDC);
+    let (messenger, token, minter) = (w.messenger(), w.token(), w.minter());
+    w.src
+        .lock()
+        .unwrap()
+        .set_allowance(w.client, messenger, U256::MAX);
+    let sweeper = w.burner();
+    w.pass(&sweeper).await;
+    let burn_tx = w.open_tx("user_1");
+    w.mine();
+    assert!(w.src.lock().unwrap().tamper_logs(burn_tx, |logs| {
+        logs.retain(|l| {
+            !(l.address == token
+                && l.decode::<IErc20::Transfer>()
+                    .is_some_and(|t| t.to == minter))
+        })
+    }));
+    w.bury();
+    w.pass(&sweeper).await;
+    assert_eq!(
+        w.db.get_review_kind(CHAIN, &key).unwrap().as_deref(),
+        Some("sweep_review")
+    );
+    assert_eq!(w.parts(&key)[0].state, PartState::Abandoned);
+    assert_eq!(w.intents_in("review").len(), 1);
+    assert!(!w.db.cctp_deposit_committed(CHAIN, &key).unwrap());
+    let gate = sweeper
+        .settle_landed_before_retry(std::slice::from_ref(&key), false)
+        .await
+        .unwrap();
+    assert!(matches!(gate, RetryGate::Refused(_)), "{gate:?}");
+    // In review: nothing more is sent.
+    w.pass(&sweeper).await;
+    assert_eq!(w.nonce(w.client), 1);
+}
+
+/// REQ-SW-16: the check itself, field by field, over a real burn's receipt.
+#[tokio::test]
+async fn req_sw_16_the_burn_check_matches_every_argument_and_the_transfer() {
+    use super::sweeper::cctp_leg_for_tests::{evaluate, Expect};
+    let w = World::new().await;
+    let (token, messenger, minter) = (w.token(), w.messenger(), w.minter());
+    let (transmitter, dest_messenger) = {
+        let (s, d) = (w.src.lock().unwrap(), w.dst.lock().unwrap());
+        (s.dep.transmitter, address_to_bytes32(d.dep.messenger))
+    };
+    let burn_tx = {
+        let mut s = w.src.lock().unwrap();
+        s.fund_token(w.client, 5 * USDC);
+        s.set_allowance(w.client, messenger, U256::MAX);
+        let h = s.inject(
+            w.client,
+            messenger,
+            alloy::sol_types::SolCall::abi_encode(&ITokenMessengerV2::depositForBurnCall {
+                amount: U256::from(5 * USDC),
+                destinationDomain: 7,
+                mintRecipient: address_to_bytes32(w.recipient),
+                burnToken: token,
+                destinationCaller: B256::ZERO,
+                maxFee: U256::ZERO,
+                minFinalityThreshold: 2000,
+            }),
+        );
+        s.mine();
+        h
+    };
+    let want = Expect {
+        token,
+        messenger,
+        depositor: w.client,
+        amount: U256::from(5 * USDC),
+        mint_recipient: address_to_bytes32(w.recipient),
+        source_domain: 6,
+        destination_domain: 7,
+        destination_messenger: dest_messenger,
+        max_fee: U256::ZERO,
+        min_finality_threshold: 2000,
+        minter,
+        source_transmitter: transmitter,
+    };
+    let receipt = |w: &World| -> TransactionReceipt {
+        serde_json::from_value(w.src.lock().unwrap().receipt_json(burn_tx)).unwrap()
+    };
+    assert_eq!(evaluate(&receipt(&w), &want), Ok(()));
+
+    // Each expectation that differs from what ran is named.
+    let cases: Vec<(&str, Expect)> = vec![
+        (
+            "amount",
+            Expect {
+                amount: U256::from(4 * USDC),
+                ..want.clone()
+            },
+        ),
+        (
+            "depositor",
+            Expect {
+                depositor: w.stranger,
+                ..want.clone()
+            },
+        ),
+        (
+            "mintRecipient",
+            Expect {
+                mint_recipient: B256::repeat_byte(1),
+                ..want.clone()
+            },
+        ),
+        (
+            "destinationDomain",
+            Expect {
+                destination_domain: 8,
+                ..want.clone()
+            },
+        ),
+        (
+            "destinationTokenMessenger",
+            Expect {
+                destination_messenger: B256::repeat_byte(2),
+                ..want.clone()
+            },
+        ),
+        (
+            "maxFee",
+            Expect {
+                max_fee: U256::from(1u8),
+                ..want.clone()
+            },
+        ),
+        (
+            "minFinalityThreshold",
+            Expect {
+                min_finality_threshold: 1000,
+                ..want.clone()
+            },
+        ),
+        (
+            "DepositForBurn logs",
+            Expect {
+                messenger: Address::repeat_byte(3),
+                ..want.clone()
+            },
+        ),
+        (
+            "no Transfer",
+            Expect {
+                minter: Address::repeat_byte(4),
+                ..want.clone()
+            },
+        ),
+        (
+            "MessageSent logs",
+            Expect {
+                source_transmitter: Address::repeat_byte(5),
+                ..want.clone()
+            },
+        ),
+        (
+            "sourceDomain",
+            Expect {
+                source_domain: 5,
+                ..want.clone()
+            },
+        ),
+    ];
+    for (named, expect) in cases {
+        let why = evaluate(&receipt(&w), &expect).unwrap_err();
+        assert!(why.contains(named), "{named}: {why}");
+    }
+
+    // A second DepositForBurn in the receipt is not this burn's alone.
+    let original = w.src.lock().unwrap().tx_logs(burn_tx).unwrap();
+    w.src.lock().unwrap().tamper_logs(burn_tx, |logs| {
+        let dup: RawLog = logs
+            .iter()
+            .find(|l| l.topics[0] == ITokenMessengerV2::DepositForBurn::SIGNATURE_HASH)
+            .unwrap()
+            .clone();
+        logs.push(dup);
+    });
+    assert!(evaluate(&receipt(&w), &want)
+        .unwrap_err()
+        .contains("2 DepositForBurn"));
+    w.src
+        .lock()
+        .unwrap()
+        .tamper_logs(burn_tx, |logs| *logs = original);
+    assert_eq!(evaluate(&receipt(&w), &want), Ok(()));
+}
+
+// ------------------------------------------------------------ reorganisations
+
+/// REQ-SW-16, REQ-SW-13: a burn a reorganisation removes is broadcast again,
+/// the same signed bytes at the same nonce, and accepted once buried.
+#[tokio::test]
+async fn req_sw_16_a_burn_removed_by_a_reorg_is_rebroadcast() {
+    let w = World::new().await;
+    let key = w.deposit("user_1", 1, 5 * USDC);
+    let messenger = w.messenger();
+    w.src
+        .lock()
+        .unwrap()
+        .set_allowance(w.client, messenger, U256::MAX);
+    let sweeper = w.burner();
+    w.pass(&sweeper).await;
+    let burn_tx = w.open_tx("user_1");
+    w.mine();
+    w.pass(&sweeper).await; // mined above the height: waits
+    w.src.lock().unwrap().reorg(1, ReorgMode::Drop);
+    assert!(!w.src.lock().unwrap().is_mined(burn_tx));
+    w.pass(&sweeper).await; // no receipt, nonce free: the same bytes again
+    let intent = w.open_intent("user_1").unwrap();
+    assert_eq!(intent.txs.len(), 1, "rebroadcast, not re-signed");
+    w.mine();
+    assert!(w.src.lock().unwrap().is_mined(burn_tx));
+    w.bury();
+    w.pass(&sweeper).await;
+    let parts = w.parts(&key);
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].state, PartState::Burned);
+    assert_eq!(parts[0].burn.as_ref().unwrap().tx_hash, burn_tx.to_string());
+}
+
+/// REQ-SW-16: a reverted receipt above the detection height is not acted on,
+/// so a reorganisation that turns it into a success yields one accepted burn,
+/// never a second burn of the same part.
+#[tokio::test]
+async fn req_sw_16_a_revert_a_reorg_turns_into_a_success_is_accepted_once() {
+    let w = World::new().await;
+    let key = w.deposit("user_1", 1, 5 * USDC);
+    let messenger = w.messenger();
+    w.src
+        .lock()
+        .unwrap()
+        .set_allowance(w.client, messenger, U256::MAX);
+    let sweeper = w.burner();
+    w.pass(&sweeper).await;
+    let burn_tx = w.open_tx("user_1");
+    w.src.lock().unwrap().burn_reverts = true;
+    w.mine();
+    assert_eq!(w.src.lock().unwrap().tx_success(burn_tx), Some(false));
+    w.pass(&sweeper).await;
+    w.pass(&sweeper).await;
+    assert_eq!(w.parts(&key)[0].state, PartState::Burning);
+    assert_eq!(w.db.get_sweep_failure_count(CHAIN, &key).unwrap(), 0);
+
+    {
+        let mut s = w.src.lock().unwrap();
+        s.burn_reverts = false;
+        s.reorg(1, ReorgMode::Requeue);
+        s.mine();
+        assert_eq!(s.tx_success(burn_tx), Some(true));
+    }
+    w.bury();
+    w.pass(&sweeper).await;
+    let parts = w.parts(&key);
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].state, PartState::Burned);
+    assert_eq!(w.db.get_sweep_failure_count(CHAIN, &key).unwrap(), 0);
+    w.pass(&sweeper).await;
+    assert_eq!(w.nonce(w.client), 1, "one burn");
+}
+
+/// REQ-SW-16, REQ-SW-4: a revert at the detection height fails the intent,
+/// abandons the part and counts toward the deposit's failures; the next pass
+/// burns again at the same part index.
+#[tokio::test]
+async fn req_sw_16_a_buried_revert_abandons_the_part_and_counts() {
+    let w = World::new().await;
+    let key = w.deposit("user_1", 1, 5 * USDC);
+    let messenger = w.messenger();
+    w.src
+        .lock()
+        .unwrap()
+        .set_allowance(w.client, messenger, U256::MAX);
+    let sweeper = w.burner();
+    w.pass(&sweeper).await;
+    w.src.lock().unwrap().burn_reverts = true;
+    w.mine();
+    w.bury();
+    w.src.lock().unwrap().burn_reverts = false;
+    w.pass(&sweeper).await; // the revert is acted on; a new burn goes out
+    assert_eq!(w.db.get_sweep_failure_count(CHAIN, &key).unwrap(), 1);
+    assert_eq!(w.intents_in("failed").len(), 1);
+    let parts = w.parts(&key);
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].state, PartState::Abandoned);
+    assert_eq!(
+        (parts[1].state, parts[1].part_index),
+        (PartState::Burning, 0)
+    );
+    w.mine();
+    w.bury();
+    w.pass(&sweeper).await;
+    assert_eq!(w.parts(&key)[1].state, PartState::Burned);
+}
+
+/// REQ-SW-13: a process that dies after the burn intent and its part are
+/// written, before signing, leaves nothing on chain: the intent is dropped and
+/// its part abandoned, and the burn is planned again.
+#[tokio::test]
+async fn req_sw_16_a_crash_before_signing_drops_the_intent_and_abandons_the_part() {
+    let w = World::new().await;
+    let key = w.deposit("user_1", 1, 5 * USDC);
+    let messenger = w.messenger();
+    w.src
+        .lock()
+        .unwrap()
+        .set_allowance(w.client, messenger, U256::MAX);
+    let sweeper = w.burner();
+    sweeper.set_crash(Some(crate::sweeper::CrashPoint::AfterIntentCreated));
+    assert!(sweeper.process_deposits_once().await.is_err());
+    assert_eq!(w.parts(&key)[0].state, PartState::Burning);
+    w.pass(&sweeper).await;
+    assert_eq!(w.intents_in("dropped").len(), 1);
+    let parts = w.parts(&key);
+    assert_eq!(parts[0].state, PartState::Abandoned);
+    assert_eq!(parts[1].state, PartState::Burning);
+    w.mine();
+    w.bury();
+    w.pass(&sweeper).await;
+    assert_eq!(w.parts(&key)[1].state, PartState::Burned);
+    assert_eq!(w.nonce(w.client), 1);
+}
+
+// ------------------------------------------------------------ the pre-burn reads
+
+/// REQ-SW-16, REQ-OB-4: a minimum fee above `max_fee` stops burns and raises
+/// `cctp_config` once; nothing is sent and no route is stored. When the reads
+/// agree again, burns resume.
+#[tokio::test]
+async fn req_sw_16_a_failing_pre_burn_check_raises_cctp_config_and_burns_nothing() {
+    let logs = LogBuf::default();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let w = World::new().await;
+    let key = w.deposit("user_1", 1, 5 * USDC);
+    let token = w.token().to_string();
+    w.src.lock().unwrap().min_fee = U256::from(1u8);
+    let sweeper = w.burner();
+    for _ in 0..3 {
+        w.pass(&sweeper).await;
+    }
+    assert!(w.open_intent("user_1").is_none());
+    assert_eq!(w.nonce(w.client), 0);
+    assert!(w.db.get_deposit_route(CHAIN, &key).unwrap().is_none());
+    let detail = sweeper.cctp_config_raised(&token).expect("cctp_config");
+    assert!(detail.contains("minimum fee"), "{detail}");
+    let text = logs.text();
+    assert_eq!(
+        text.matches("EVMHOT_ALERT kind=cctp_config network=base")
+            .count(),
+        1,
+        "raised once for the spell: {text}"
+    );
+
+    w.src.lock().unwrap().min_fee = U256::ZERO;
+    w.pass(&sweeper).await;
+    assert!(sweeper.cctp_config_raised(&token).is_none());
+    assert!(w.open_intent("user_1").is_some(), "burns resume");
+}
+
+/// REQ-SW-16: each mismatch the pre-burn reads can show stops burns.
+#[tokio::test]
+async fn req_sw_16_pre_burn_mismatches_each_stop_burns() {
+    type Break = fn(&World);
+    let cases: Vec<(&str, Break)> = vec![
+        ("burn limit", |w| {
+            let t = w.token();
+            w.src.lock().unwrap().set_burn_limit(t, U256::from(USDC));
+        }),
+        ("destination_token", |w| {
+            let t = w.token();
+            w.dst
+                .lock()
+                .unwrap()
+                .set_remote_token(6, t, Address::repeat_byte(0x77));
+        }),
+        ("remote messenger", |w| {
+            w.src.lock().unwrap().set_remote_messenger(7, Address::ZERO);
+        }),
+    ];
+    for (name, break_it) in cases {
+        let w = World::new().await;
+        w.deposit("user_1", 1, 5 * USDC);
+        break_it(&w);
+        let sweeper = w.burner();
+        w.pass(&sweeper).await;
+        assert!(w.open_intent("user_1").is_none(), "{name}");
+        assert!(
+            sweeper.cctp_config_raised(&w.token().to_string()).is_some(),
+            "{name}"
+        );
+    }
+}
+
+/// REQ-SW-16: a messenger without a fee switch reverts the fee read; that is a
+/// zero fee, and burns go ahead.
+#[tokio::test]
+async fn req_sw_16_a_reverting_fee_read_is_a_zero_fee() {
+    let w = World::new().await;
+    let key = w.deposit("user_1", 1, 5 * USDC);
+    w.src.lock().unwrap().min_fee_reverts = true;
+    let sweeper = w.burner();
+    w.approve_and_burn(&sweeper).await;
+    assert_eq!(w.parts(&key)[0].state, PartState::Burned);
+    assert!(sweeper.cctp_config_raised(&w.token().to_string()).is_none());
+}
+
+/// REQ-SW-16: a read that fails in transport means no burn this pass, and no
+/// `cctp_config`; the next pass reads again.
+#[tokio::test]
+async fn req_sw_16_a_transport_error_skips_the_pass_without_cctp_config() {
+    let w = World::new().await;
+    let key = w.deposit("user_1", 1, 5 * USDC);
+    let sweeper = w.burner();
+    w.dst_endpoint.lock().unwrap().fail_all = Some((-32603, "upstream unavailable".into()));
+    for _ in 0..2 {
+        w.pass(&sweeper).await;
+    }
+    assert!(w.open_intent("user_1").is_none());
+    assert_eq!(w.nonce(w.client), 0);
+    assert!(sweeper.cctp_config_raised(&w.token().to_string()).is_none());
+    assert_eq!(w.db.get_sweep_failure_count(CHAIN, &key).unwrap(), 0);
+    w.dst_endpoint.lock().unwrap().fail_all = None;
+    w.pass(&sweeper).await;
+    assert!(w.open_intent("user_1").is_some());
+}
+
+// ------------------------------------------------------------ routes
+
+/// REQ-SW-19: a registration outside the clients goes to `others`. Held under
+/// `others = "hold"`, with no route stored; swept to an `others` transfer
+/// table, with the `others` route stored and `deposit_swept` sent.
+#[tokio::test]
+async fn req_sw_19_a_registration_outside_the_clients_goes_to_others() {
+    // Held.
+    let w = World::new().await;
+    let key = w.deposit("user_2", 1, 5 * USDC);
+    let sweeper = w.burner();
+    for _ in 0..3 {
+        w.pass(&sweeper).await;
+        w.mine();
+    }
+    assert_eq!(w.nonce(w.stranger), 0);
+    assert!(w.db.get_deposit_route(CHAIN, &key).unwrap().is_none());
+    assert_eq!(w.detected(), vec![key.clone()]);
+
+    // A transfer table.
+    let w = World::new().await;
+    let key = w.deposit("user_2", 1, 5 * USDC);
+    let sweeper = w.sweeper(w.config(&format!(
+        "{{ kind = \"transfer\", address = \"{OTHERS_TARGET}\" }}"
+    )));
+    w.pass(&sweeper).await;
+    let intent = w.open_intent("user_2").expect("a transfer");
+    assert!(!intent.group_key.contains("cctp"));
+    assert_eq!(intent.target.to_lowercase(), OTHERS_TARGET);
+    assert_eq!(
+        w.db.get_deposit_route(CHAIN, &key).unwrap().unwrap().route,
+        Route::Others
+    );
+    w.mine();
+    w.pass(&sweeper).await; // the transfer's receipt
+    w.pass(&sweeper).await; // settled
+    assert!(w.detected().is_empty());
+    assert!(w.swept_webhook(&key));
+    assert_eq!(
+        w.balance(Address::from_str(OTHERS_TARGET).unwrap()),
+        U256::from(5 * USDC)
+    );
+    assert!(w.parts(&key).is_empty());
+}
+
+/// REQ-SW-6, REQ-SW-19: releasing a hold sends each held deposit to its own
+/// route: the client's deposit is burned, another registration's stays held.
+#[tokio::test]
+async fn req_sw_6_a_hold_release_goes_to_each_deposits_route() {
+    let w = World::new().await;
+    let client_key = w.deposit("user_1", 1, 5 * USDC);
+    let stranger_key = w.deposit("user_2", 2, 5 * USDC);
+    let mut held = w.config("\"hold\"");
+    for target in held.token_targets.values_mut() {
+        *target = target.cctp.as_ref().unwrap().others.as_ref().clone();
+    }
+    let holding = w.sweeper(held);
+    for _ in 0..3 {
+        w.pass(&holding).await;
+    }
+    assert_eq!((w.nonce(w.client), w.nonce(w.stranger)), (0, 0));
+    assert!(w
+        .db
+        .get_deposit_route(CHAIN, &client_key)
+        .unwrap()
+        .is_none());
+
+    let sweeper = w.burner();
+    w.approve_and_burn(&sweeper).await;
+    assert_eq!(w.parts(&client_key)[0].state, PartState::Burned);
+    assert_eq!(w.nonce(w.stranger), 0);
+    assert!(w
+        .db
+        .get_deposit_route(CHAIN, &stranger_key)
+        .unwrap()
+        .is_none());
+    assert!(w.detected().contains(&stranger_key));
+}
+
+// ------------------------------------------------------------ INV-5
+
+/// INV-5 (while T-005-05 is not built): a deposit with a part is never burned
+/// again, swept or reported, under the cctp_burn target or under a
+/// configuration that would route it elsewhere.
+#[tokio::test]
+async fn inv_5_a_deposit_with_a_part_is_never_burned_twice_or_swept() {
+    let w = World::new().await;
+    let key = w.deposit("user_1", 1, 5 * USDC);
+    let sweeper = w.burner();
+    w.approve_and_burn(&sweeper).await;
+    assert_eq!(w.parts(&key)[0].state, PartState::Burned);
+    // More of the token arrives at the address outside any deposit.
+    w.src.lock().unwrap().fund_token(w.client, 5 * USDC);
+    for _ in 0..4 {
+        w.pass(&sweeper).await;
+        w.mine();
+        w.bury();
+    }
+    assert_eq!(w.nonce(w.client), 2);
+    assert_eq!(w.parts(&key).len(), 1);
+
+    // A configuration that drops the target (refused at load, REQ-SW-19) would
+    // route the deposit to a plain transfer: it is still not planned.
+    let mut moved = w.config("\"hold\"");
+    for target in moved.token_targets.values_mut() {
+        target.kind = crate::config::TargetKind::Transfer;
+        target.address = Some(OTHERS_TARGET.to_string());
+        target.cctp = None;
+    }
+    let elsewhere = w.sweeper(moved);
+    for _ in 0..3 {
+        w.pass(&elsewhere).await;
+        w.mine();
+    }
+    assert_eq!(w.nonce(w.client), 2);
+    assert_eq!(w.detected(), vec![key.clone()]);
+    assert!(!w.swept_webhook(&key));
+}
+
+/// REQ-SW-19: detection logs each deposit's route, naming the registration's
+/// client form, so one that misses the list is visible.
+#[tokio::test]
+async fn req_sw_19_detection_logs_each_deposits_route() {
+    let w = World::new().await;
+    let target = w
+        .config("\"hold\"")
+        .target_for_token(&w.token().to_string());
+    let served = crate::cctp_routes::route_log_line(&target, CLIENT).unwrap();
+    assert!(served.starts_with("route cctp_burn to polygon"), "{served}");
+    let other = crate::cctp_routes::route_log_line(&target, STRANGER).unwrap();
+    assert!(other.starts_with("route others (hold)"), "{other}");
+    assert!(other.contains("/hooks/third"), "{other}");
+}
+
+// ------------------------------------------------------------ failed deposits
+
+/// REQ-SW-4, REQ-SW-16: five burns that revert at the detection height fail
+/// the deposit; each burn's part was abandoned as its intent failed, so the
+/// failed deposit holds no committed part.
+#[tokio::test]
+async fn req_sw_4_a_deposit_failed_by_reverted_burns_keeps_no_committed_part() {
+    let w = World::new().await;
+    let key = w.deposit("user_1", 1, 5 * USDC);
+    let messenger = w.messenger();
+    w.src
+        .lock()
+        .unwrap()
+        .set_allowance(w.client, messenger, U256::MAX);
+    let sweeper = w.burner();
+    w.pass(&sweeper).await;
+    for _ in 0..5 {
+        w.src.lock().unwrap().burn_reverts = true;
+        w.mine();
+        w.bury();
+        w.src.lock().unwrap().burn_reverts = false;
+        w.pass(&sweeper).await; // the revert is acted on (and, until the fifth, a new burn sent)
+    }
+    assert_eq!(w.db.get_sweep_failure_count(CHAIN, &key).unwrap(), 5);
+    assert!(w.detected().is_empty(), "the deposit failed");
+    assert!(w.open_intent("user_1").is_none());
+    let parts = w.parts(&key);
+    assert_eq!(parts.len(), 5);
+    assert!(parts.iter().all(|p| p.state == PartState::Abandoned));
+    assert!(!w.db.cctp_deposit_committed(CHAIN, &key).unwrap());
+}
+
+/// A deposit that fails while a part is still `burning` under an intent that
+/// already ended without a burn (a process stopped between the two writes)
+/// has that part abandoned with it.
+#[tokio::test]
+async fn req_sw_16_a_failed_deposit_abandons_a_part_left_burning_by_a_crash() {
+    use crate::db::{CctpParams, NewCctpPart, NewSweepIntent};
+    let w = World::new().await;
+    let key = w.deposit("user_1", 1, 5 * USDC);
+    let token = w.token().to_string();
+    let new_part = |intent: i64, index: u64| NewCctpPart {
+        chain: CHAIN.into(),
+        deposit_key: key.clone(),
+        part_index: index,
+        amount: USDC.to_string(),
+        burn_intent_id: intent,
+        dest_head: 100,
+        params: CctpParams {
+            token_messenger: w.messenger().to_string(),
+            message_transmitter: "0x03".into(),
+            destination: "polygon".into(),
+            destination_token: "0x04".into(),
+            mint_recipient: w.recipient.to_string(),
+            source_domain: 6,
+            destination_domain: 7,
+            attestation_url: "https://attestation.example.invalid".into(),
+            min_finality_threshold: 2000,
+            max_fee: "0".into(),
+        },
+    };
+    let intent = |w: &World| {
+        w.db.create_sweep_intent(&NewSweepIntent {
+            chain: CHAIN.into(),
+            account_id: "user_1".into(),
+            address: w.client.to_string().to_lowercase(),
+            token_address: token.clone(),
+            group_key: format!("user_1|{}|cctp_burn", token.to_lowercase()),
+            keys: vec![key.clone()],
+            part_index: 0,
+            amount: USDC.to_string(),
+            target: w.messenger().to_string(),
+        })
+        .unwrap()
+    };
+    let ended = intent(&w);
+    let stale = w.db.create_cctp_part(&new_part(ended, 0)).unwrap();
+    w.db.finish_sweep_intent(ended, "failed").unwrap();
+
+    // The token is no longer admitted: the deposit fails (REQ-SW-8's path).
+    let mut chain = w.config("\"hold\"");
+    chain.allowed_token_addresses = ["0x00000000000000000000000000000000000c0de9".to_string()]
+        .into_iter()
+        .collect();
+    w.pass(&w.sweeper(chain)).await;
+    assert!(w.detected().is_empty());
+    assert_eq!(
+        w.db.get_cctp_part(stale).unwrap().unwrap().state,
+        PartState::Abandoned
+    );
+}

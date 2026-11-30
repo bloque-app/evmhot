@@ -209,6 +209,10 @@ pub struct BurnRecord {
     pub block_hash: String,
     /// Unix seconds when the burn was accepted (`cctp_unminted` counts from it).
     pub accepted_at: u64,
+    /// `0x` hex of the message the burn's `MessageSent` carried, as the source
+    /// network emitted it (nonce and finality executed still zero; the attested
+    /// message fills them in).
+    pub message: String,
 }
 
 /// The attested message. A re-attestation stores a new one for the same part.

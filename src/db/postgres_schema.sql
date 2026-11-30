@@ -204,8 +204,11 @@ CREATE TABLE IF NOT EXISTS cctp_parts (
   mint_block_number BIGINT,
   mint_block_hash TEXT,
   mint_log_index BIGINT,
-  mint_amount TEXT
+  mint_amount TEXT,
+  burn_message TEXT
 );
+-- V7 (F-005 T-005-04): the message an accepted burn's MessageSent carried.
+ALTER TABLE cctp_parts ADD COLUMN IF NOT EXISTS burn_message TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_cctp_parts_burn_intent ON cctp_parts (burn_intent_id);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_cctp_parts_part ON cctp_parts (chain, deposit_key, part_index) WHERE state <> 'abandoned';
 CREATE UNIQUE INDEX IF NOT EXISTS uq_cctp_parts_nonce ON cctp_parts (chain, nonce) WHERE nonce IS NOT NULL;
