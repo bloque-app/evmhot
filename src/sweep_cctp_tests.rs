@@ -1376,15 +1376,27 @@ async fn req_sw_16_approvals_that_leave_the_allowance_short_stop_after_two() {
 
 // ------------------------------------------------------------ parts as paid (T-005-05)
 
-/// REQ-SW-3: a deposit with a cctp_burn part is never settled by the zero
-/// balance rule, even under a whole-balance target and an empty address.
+/// INV-5, REQ-SW-3: a deposit with a cctp_burn part, under a configuration
+/// that routes its token to a plain whole-balance target (refused at load), is
+/// kept out of every transfer path by the sweeper's part guard: never swept,
+/// and never settled by the zero-balance rule however long its address is
+/// empty. (The zero-balance rule's own part check sits behind that guard, as
+/// defence in depth.)
 #[tokio::test]
-async fn req_sw_3_never_settles_a_deposit_with_a_part_in_flight() {
+async fn inv_5_the_part_guard_keeps_a_deposit_with_a_part_off_transfer_paths() {
     use crate::db::{CctpParams, NewCctpPart, NewSweepIntent};
     let w = World::new().await;
     // A deposit whose tokens left in a burn: the address holds none of them.
     let key = w.deposit_funded("user_1", 1, 5 * USDC, false);
     let token = w.token().to_string();
+    // A part is only ever made after its deposit's route is stored.
+    w.db.fix_deposit_route(
+        CHAIN,
+        &key,
+        &token,
+        &crate::db::DepositRoute::cctp_burn("{}"),
+    )
+    .unwrap();
     let intent =
         w.db.create_sweep_intent(&NewSweepIntent {
             chain: CHAIN.into(),
@@ -1453,6 +1465,20 @@ async fn req_sw_3_never_settles_a_deposit_with_a_part_in_flight() {
     assert_eq!(w.status(&key), "detected", "not settled without a sweep");
     assert!(!w.swept_webhook(&key));
     assert_eq!(w.nonce(w.client), 0);
+    // The token can have parts (the store holds one), so the guard read them.
+    assert!(sweeper.parts_reads() > 0);
+}
+
+/// Operators see burned deposits: the queue counts them.
+#[tokio::test]
+async fn a_burned_deposit_is_counted_in_the_queue() {
+    let w = World::new().await;
+    let key = w.deposit("user_1", 1, 5 * USDC);
+    w.approve_and_burn(&w.burner()).await;
+    assert_eq!(w.status(&key), "burned");
+    let counts = w.db.deposit_queue_counts(CHAIN).unwrap();
+    assert_eq!((counts.erc20_burned, counts.erc20_detected), (1, 0));
+    assert!(counts.has_pending());
 }
 
 /// REQ-SW-6, REQ-SW-19: a burned deposit leaves the plan, so a whole-balance

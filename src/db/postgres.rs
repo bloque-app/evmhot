@@ -735,6 +735,12 @@ impl PostgresBackend {
                 &[&chain],
             )?
             .get(0);
+        let erc20_burned: i64 = client
+            .query_one(
+                "SELECT COUNT(*) FROM erc20_deposits WHERE chain = $1 AND status = 'burned'",
+                &[&chain],
+            )?
+            .get(0);
         Ok(DepositQueueCounts {
             native_detected: native_detected as u64,
             native_failed: native_failed as u64,
@@ -742,6 +748,7 @@ impl PostgresBackend {
             erc20_detected: erc20_detected as u64,
             erc20_failed: erc20_failed as u64,
             erc20_needs_review: erc20_needs_review as u64,
+            erc20_burned: erc20_burned as u64,
         })
     }
 

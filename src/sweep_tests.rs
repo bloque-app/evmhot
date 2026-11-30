@@ -2466,6 +2466,50 @@ async fn per_transfer_split_deposit_keeps_all_parts_for_that_deposit() {
     assert_ne!(first["sweeps"][0], second["sweeps"][0]);
 }
 
+/// F-005 T-005-05 (REQ-SW-14, REQ-SW-15): a token whose target is not
+/// `cctp_burn`, on a network whose store holds no part for it, never has its
+/// deposits' `cctp_burn` parts read: not for what they are owed, not for the
+/// reservation, not for the guard or for REQ-SW-3. A split sweep with a deposit
+/// in review on the pair (so every owed read runs) makes no such read.
+#[tokio::test]
+async fn a_plain_token_never_reads_cctp_parts() {
+    let fx = fixture();
+    fx.token_deposit("0xaaa", 1, "250", Some(SENDER_A));
+    fx.token_deposit("0xbbb", 2, "50", Some(SENDER_A));
+    fx.db
+        .mark_erc20_deposits_needs_review_for_keys(
+            TEST_CHAIN,
+            &["0xbbb:2".to_string()],
+            "sweep_review",
+        )
+        .unwrap();
+    let hs: Vec<String> = (0..3).map(|i| sweep_tx(640 + i)).collect();
+    let amounts = [84u128, 83, 83];
+    let receipts = hs
+        .iter()
+        .zip(amounts)
+        .enumerate()
+        .map(|(i, (h, a))| {
+            (
+                h.clone(),
+                ok_receipt(h, 90 + i as u64, 1, TOKEN, &fx.addr, TARGET_A, a),
+            )
+        })
+        .collect();
+    let rpc = Rpc::start(300, hs, receipts).await;
+    let sweeper = fx.sweeper(
+        &rpc,
+        target_for(TOKEN, |t| {
+            t.per_transfer = true;
+            t.max = Some(U256::from(100u64));
+        }),
+    );
+    sweeper.process_deposits_n(10).await.unwrap();
+    assert_eq!(rpc.sent(), 3);
+    assert!(fx.swept_webhook("0xaaa:1").is_some());
+    assert_eq!(sweeper.parts_reads(), 0);
+}
+
 #[tokio::test]
 async fn per_transfer_shortfall_goes_to_review() {
     let fx = fixture();

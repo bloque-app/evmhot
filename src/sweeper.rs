@@ -46,6 +46,13 @@ pub struct Sweeper {
     pass_reads: std::sync::Mutex<HashMap<String, cctp_leg::PassReads>>,
     /// The `cctp_config` spell per token: what was raised, and when.
     cctp_config_raised: std::sync::Mutex<HashMap<String, (String, std::time::Instant)>>,
+    /// Tokens (lowercased) whose deposits have a `cctp_burn` part not abandoned,
+    /// read once per pass. With the tokens whose target is `cctp_burn`, the only
+    /// ones whose deposits' parts are read: a plain token's never are.
+    tokens_with_parts: std::sync::Mutex<HashSet<String>>,
+    /// Test-only: how many per-deposit reads of `cctp_parts` the sweeper made.
+    #[cfg(test)]
+    parts_reads: std::sync::atomic::AtomicU64,
 }
 
 /// Where a test may stop a pass, as if the process died there.
@@ -151,6 +158,9 @@ impl Sweeper {
             destinations: HashMap::new(),
             pass_reads: std::sync::Mutex::new(HashMap::new()),
             cctp_config_raised: std::sync::Mutex::new(HashMap::new()),
+            tokens_with_parts: std::sync::Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            parts_reads: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -217,13 +227,14 @@ impl Sweeper {
             Ok(counts) => {
                 if counts.has_pending() {
                     info!(
-                        "[{}] Sweeper queue ({reason}): native detected={}, native failed={}, erc20 detected={}, erc20 failed={}, erc20 needs_review={}",
+                        "[{}] Sweeper queue ({reason}): native detected={}, native failed={}, erc20 detected={}, erc20 failed={}, erc20 needs_review={}, erc20 burned={}",
                         self.chain.name,
                         counts.native_detected,
                         counts.native_failed,
                         counts.erc20_detected,
                         counts.erc20_failed,
-                        counts.erc20_needs_review
+                        counts.erc20_needs_review,
+                        counts.erc20_burned
                     );
                 }
             }
@@ -239,6 +250,7 @@ impl Sweeper {
     async fn process_deposits(&self) -> Result<()> {
         // REQ-SW-16: the pre-burn reads are made once per pass.
         self.pass_reads.lock().unwrap().clear();
+        self.refresh_tokens_with_parts().await?;
         self.recheck_review_gone().await?;
         let chain_name = self.chain.name.clone();
         let (erc20, native, open) = {
@@ -392,7 +404,10 @@ impl Sweeper {
                 // sent until every part's mint passes (T-005-07 to T-005-10).
                 continue;
             }
-            if route != Some(Route::CctpBurn) && self.deposit_has_part(&deposit.key).await? {
+            if route != Some(Route::CctpBurn)
+                && self.may_have_parts(&deposit.token_address)
+                && self.deposit_has_part(&deposit.key).await?
+            {
                 // INV-5: a deposit with a cctp_burn part (burning, or burned and
                 // not yet minted) is planned by the source leg only, whatever the
                 // configuration now says. REQ-SW-19 refuses such a change at load.
@@ -1576,11 +1591,11 @@ impl Sweeper {
                 .iter()
                 .any(|(st, _)| st != "failed" && st != "dropped" && st != "closed_by_operator");
             // REQ-SW-3 never applies to a deposit with a cctp_burn part in flight
-            // (REQ-SW-16): its funds left in a burn, not into nothing.
-            let mut has_parts = false;
-            for key in &keys {
-                has_parts |= self.deposit_has_part(key).await?;
-            }
+            // (REQ-SW-16): its funds left in a burn, not into nothing. The guard
+            // in `process_address` keeps such deposits out of this path already;
+            // this is defence in depth, read only for a token that can have parts.
+            let has_parts = self.may_have_parts(&first.token_address)
+                && !self.live_parts_of(&keys).await?.is_empty();
             if token_balance.is_zero() && !owed_mode && !could_have_moved && !has_parts {
                 let retry_count = {
                     let chain_name = self.chain.name.clone();
@@ -1899,7 +1914,9 @@ impl Sweeper {
         for record in self.recorded_sweeps(&keys).await? {
             paid += U256::from_str(&record.sweep_amount)?;
         }
-        paid += self.parts_paid(&keys).await?;
+        if group.iter().any(|d| self.may_have_parts(&d.token_address)) {
+            paid += self.parts_paid(&keys).await?;
+        }
         Ok(owed.saturating_sub(paid))
     }
 

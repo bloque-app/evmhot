@@ -22,6 +22,9 @@
 - T-005-06 Sender check: two endpoints, one stored verdict, 7702; `contract_sender` and `sender_unchecked`.
 - T-005-07 Attestation client: timing, 404 and empty answers, the 5-minute 429 pause, re-attestation.
 - T-005-08 Mint lookup and the coordinate between `MessageReceived` logs; batched relays by others.
+  - [ ] A minted part stops counting in `remaining_owed` once its mint is recorded as the deposit's sweep, so its
+    amount is never paid twice (a recorded sweep and a part).
+  - [ ] A `burned` deposit whose every part is minted moves to `swept`.
 - T-005-09 Relayer (faucet index 1): the relay loop, relay intents, simulation before signing, per-part backoff and
   `relay_failing`, `usedNonces` and expiry before every resend, re-attestation with a fee bump, and its gas through
   `ensure_gas`.

@@ -2169,6 +2169,21 @@ mod f005 {
             .unwrap()
             .iter()
             .any(|d| d.deposit_key == key4));
+        // One read for several deposits' parts; the tokens that have parts.
+        let batch = db
+            .cctp_parts_for_deposits("base", &[key3.clone(), key4.clone(), "0xnone:9".into()])
+            .unwrap();
+        assert_eq!(
+            batch.iter().map(|p| p.id).collect::<Vec<_>>(),
+            [pl, p4],
+            "oldest first"
+        );
+        assert!(db.cctp_parts_for_deposits("base", &[]).unwrap().is_empty());
+        assert_eq!(
+            db.tokens_with_cctp_parts("base").unwrap(),
+            [BASE_USDC.to_lowercase()]
+        );
+        assert!(db.tokens_with_cctp_parts("polygon").unwrap().is_empty());
         // No other path moves a burned deposit: not to review, failed or swept.
         let keys4 = std::slice::from_ref(&key4);
         db.mark_erc20_deposits_needs_review_for_keys("base", keys4, "sweep_review")

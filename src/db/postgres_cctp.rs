@@ -269,6 +269,34 @@ impl PostgresBackend {
         rows.iter().map(part_from_row).collect()
     }
 
+    pub fn cctp_parts_for_deposits(
+        &self,
+        chain: &str,
+        deposit_keys: &[String],
+    ) -> Result<Vec<CctpPart>> {
+        let mut guard = self.conn()?;
+        let keys: Vec<&str> = deposit_keys.iter().map(String::as_str).collect();
+        let rows = guard.client().query(
+            &format!(
+                "SELECT {PART_COLUMNS} FROM cctp_parts
+                 WHERE chain = $1 AND deposit_key = ANY($2) ORDER BY id"
+            ),
+            &[&chain, &keys],
+        )?;
+        rows.iter().map(part_from_row).collect()
+    }
+
+    pub fn tokens_with_cctp_parts(&self, chain: &str) -> Result<Vec<String>> {
+        let mut guard = self.conn()?;
+        let rows = guard.client().query(
+            "SELECT DISTINCT lower(r.token_address) FROM cctp_parts p
+             JOIN deposit_routes r ON r.chain = p.chain AND r.deposit_key = p.deposit_key
+             WHERE p.chain = $1 AND p.state <> 'abandoned'",
+            &[&chain],
+        )?;
+        Ok(rows.iter().map(|r| r.get::<_, String>(0)).collect())
+    }
+
     pub fn cctp_parts_in_state(&self, chain: &str, state: PartState) -> Result<Vec<CctpPart>> {
         let mut guard = self.conn()?;
         let rows = guard.client().query(

@@ -401,8 +401,58 @@ fn params_of(cctp: &CctpBurnTarget) -> CctpParams {
 }
 
 impl Sweeper {
+    /// Reads, once per pass, which tokens' deposits have a part not abandoned.
+    pub(super) async fn refresh_tokens_with_parts(&self) -> Result<()> {
+        let c = self.chain.name.clone();
+        let tokens = self
+            .db
+            .blocking(move |db| db.tokens_with_cctp_parts(&c))
+            .await?;
+        *self.tokens_with_parts.lock().unwrap() = tokens.into_iter().collect();
+        Ok(())
+    }
+
+    /// Whether a token's deposits can have `cctp_burn` parts: its target (and so
+    /// its `others`) is `cctp_burn`, or the store holds a part for one of its
+    /// deposits (this pass's read). Parts are created only under a `cctp_burn`
+    /// target, so for any other token no part is read at all.
+    pub(super) fn may_have_parts(&self, token: &str) -> bool {
+        self.chain.target_for_token(token).kind == crate::config::TargetKind::CctpBurn
+            || self
+                .tokens_with_parts
+                .lock()
+                .unwrap()
+                .contains(&token.to_lowercase())
+    }
+
+    /// Whether any deposit on this network can have parts: a token's target is
+    /// `cctp_burn`, or this pass's read found a part.
+    fn network_may_have_parts(&self) -> bool {
+        self.chain
+            .token_targets
+            .values()
+            .any(|t| t.kind == crate::config::TargetKind::CctpBurn)
+            || !self.tokens_with_parts.lock().unwrap().is_empty()
+    }
+
+    #[cfg(test)]
+    fn count_parts_read(&self) {
+        self.parts_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(not(test))]
+    fn count_parts_read(&self) {}
+
+    /// Test-only: the per-deposit reads of `cctp_parts` made so far.
+    #[cfg(test)]
+    pub(crate) fn parts_reads(&self) -> u64 {
+        self.parts_reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Whether a deposit has a `cctp_burn` part that is not abandoned.
     pub(super) async fn deposit_has_part(&self, key: &str) -> Result<bool> {
+        self.count_parts_read();
         let (c, k) = (self.chain.name.clone(), key.to_string());
         self.db
             .blocking(move |db| db.cctp_deposit_committed(&c, &k))
@@ -647,24 +697,32 @@ impl Sweeper {
     /// paid in what they are owed (`remaining_owed`).
     pub(super) async fn parts_paid(&self, keys: &[String]) -> Result<U256> {
         let mut paid = U256::ZERO;
-        for key in keys {
-            for part in self.live_parts(key).await? {
-                paid += U256::from_str(&part.amount)?;
-            }
+        for part in self.live_parts_of(keys).await? {
+            paid += U256::from_str(&part.amount)?;
         }
         Ok(paid)
     }
 
-    /// A deposit's parts that are not abandoned, oldest first.
-    async fn live_parts(&self, key: &str) -> Result<Vec<CctpPart>> {
-        let (c, k) = (self.chain.name.clone(), key.to_string());
+    /// These deposits' parts that are not abandoned, oldest first, in one read.
+    pub(super) async fn live_parts_of(&self, keys: &[String]) -> Result<Vec<CctpPart>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.count_parts_read();
+        let (c, k) = (self.chain.name.clone(), keys.to_vec());
         Ok(self
             .db
-            .blocking(move |db| db.cctp_parts_for_deposit(&c, &k))
+            .blocking(move |db| db.cctp_parts_for_deposits(&c, &k))
             .await?
             .into_iter()
             .filter(|p| p.state != PartState::Abandoned)
             .collect())
+    }
+
+    /// A deposit's parts that are not abandoned, oldest first.
+    async fn live_parts(&self, key: &str) -> Result<Vec<CctpPart>> {
+        self.live_parts_of(std::slice::from_ref(&key.to_string()))
+            .await
     }
 
     /// What a deposit has committed to parts, and so what is left to burn.
@@ -1122,17 +1180,17 @@ impl Sweeper {
     /// marked `landed` before its intent ends in review, so a `burning` part
     /// under a `review` intent is one whose burn never showed a receipt.
     pub(super) async fn abandon_closed_burning_parts(&self, keys: &[String]) -> Result<()> {
-        let mut parts: Vec<CctpPart> = Vec::new();
-        for key in keys {
-            let (c, k) = (self.chain.name.clone(), key.clone());
-            parts.extend(
-                self.db
-                    .blocking(move |db| db.cctp_parts_for_deposit(&c, &k))
-                    .await?
-                    .into_iter()
-                    .filter(|p| p.state == PartState::Burning),
-            );
+        // Called for any failed deposit: a network with no cctp_burn target and
+        // no part in the store reads nothing.
+        if !self.network_may_have_parts() {
+            return Ok(());
         }
+        let parts: Vec<CctpPart> = self
+            .live_parts_of(keys)
+            .await?
+            .into_iter()
+            .filter(|p| p.state == PartState::Burning)
+            .collect();
         if parts.is_empty() {
             return Ok(());
         }

@@ -296,6 +296,37 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    pub fn cctp_parts_for_deposits(
+        &self,
+        chain: &str,
+        deposit_keys: &[String],
+    ) -> Result<Vec<CctpPart>> {
+        let conn = self.read.get()?;
+        let marks: Vec<String> = (0..deposit_keys.len())
+            .map(|i| format!("?{}", i + 2))
+            .collect();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {PART_COLUMNS} FROM cctp_parts
+             WHERE chain = ?1 AND deposit_key IN ({}) ORDER BY id",
+            marks.join(", ")
+        ))?;
+        let mut values: Vec<&dyn rusqlite::ToSql> = vec![&chain];
+        values.extend(deposit_keys.iter().map(|k| k as &dyn rusqlite::ToSql));
+        let rows = stmt.query_map(values.as_slice(), part_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn tokens_with_cctp_parts(&self, chain: &str) -> Result<Vec<String>> {
+        let conn = self.read.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT lower(r.token_address) FROM cctp_parts p
+             JOIN deposit_routes r ON r.chain = p.chain AND r.deposit_key = p.deposit_key
+             WHERE p.chain = ?1 AND p.state <> 'abandoned'",
+        )?;
+        let rows = stmt.query_map(params![chain], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
+    }
+
     pub fn cctp_parts_in_state(&self, chain: &str, state: PartState) -> Result<Vec<CctpPart>> {
         let conn = self.read.get()?;
         let mut stmt = conn.prepare(&format!(

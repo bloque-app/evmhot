@@ -48,6 +48,9 @@ pub struct DepositQueueCounts {
     pub erc20_failed: u64,
     /// Token deposits an operator must look at (`needs_review`).
     pub erc20_needs_review: u64,
+    /// Token deposits burned over CCTP and waiting for their mints
+    /// (`burned`, amendment 0008 A2).
+    pub erc20_burned: u64,
 }
 
 impl DepositQueueCounts {
@@ -58,6 +61,7 @@ impl DepositQueueCounts {
             || self.erc20_detected > 0
             || self.erc20_failed > 0
             || self.erc20_needs_review > 0
+            || self.erc20_burned > 0
     }
 }
 
@@ -792,6 +796,32 @@ impl Db {
         match self.inner.as_ref() {
             DbInner::Sqlite(s) => s.get_cctp_part(id),
             DbInner::Postgres(p) => p.get_cctp_part(id),
+        }
+    }
+
+    /// Every part of these deposits (any state), oldest first, in one read.
+    pub fn cctp_parts_for_deposits(
+        &self,
+        chain: &str,
+        deposit_keys: &[String],
+    ) -> Result<Vec<CctpPart>> {
+        if deposit_keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.cctp_parts_for_deposits(chain, deposit_keys),
+            DbInner::Postgres(p) => p.cctp_parts_for_deposits(chain, deposit_keys),
+        }
+    }
+
+    /// The tokens (lowercased) of a network's deposits that have a part not
+    /// abandoned, through each deposit's stored route (a part is only ever
+    /// created after its deposit's route is stored). One read; it tells the
+    /// sweeper which tokens can have parts at all.
+    pub fn tokens_with_cctp_parts(&self, chain: &str) -> Result<Vec<String>> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.tokens_with_cctp_parts(chain),
+            DbInner::Postgres(p) => p.tokens_with_cctp_parts(chain),
         }
     }
 
