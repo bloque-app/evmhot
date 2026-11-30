@@ -336,6 +336,16 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    pub fn attested_cctp_parts_for_destination(&self, destination: &str) -> Result<Vec<CctpPart>> {
+        let conn = self.read.get()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {PART_COLUMNS} FROM cctp_parts
+             WHERE destination = ?1 AND state = 'attested' ORDER BY id"
+        ))?;
+        let rows = stmt.query_map(params![destination], part_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn mark_cctp_part_burned(&self, id: i64, burn: &BurnRecord) -> Result<bool> {
         let burn = burn.clone();
         self.with_write(move |conn| {
@@ -535,6 +545,46 @@ impl Db {
                 relay_from_row,
             )
             .optional()?)
+    }
+
+    pub fn bump_cctp_relay_intent_passes(&self, id: i64) -> Result<u64> {
+        self.with_write(move |conn| {
+            conn.execute(
+                "UPDATE cctp_relay_intents SET passes = passes + 1 WHERE id = ?1",
+                params![id],
+            )?;
+            let passes: i64 = conn.query_row(
+                "SELECT passes FROM cctp_relay_intents WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )?;
+            Ok(passes as u64)
+        })
+    }
+
+    pub fn note_cctp_relay_nonce_used_block(&self, id: i64, block: u64) -> Result<u64> {
+        self.with_write(move |conn| {
+            conn.execute(
+                "UPDATE cctp_relay_intents SET gone_block = ?2 WHERE id = ?1 AND gone_block = 0",
+                params![id, block as i64],
+            )?;
+            let first: i64 = conn.query_row(
+                "SELECT gone_block FROM cctp_relay_intents WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )?;
+            Ok(first as u64)
+        })
+    }
+
+    pub fn highest_cctp_relay_nonce(&self, chain: &str) -> Result<Option<u64>> {
+        let conn = self.read.get()?;
+        let n: Option<i64> = conn.query_row(
+            "SELECT MAX(nonce) FROM cctp_relay_intents WHERE chain = ?1",
+            params![chain],
+            |r| r.get(0),
+        )?;
+        Ok(n.map(|n| n as u64))
     }
 
     pub fn cctp_relay_intents_for_part(&self, part_id: i64) -> Result<Vec<RelayIntent>> {

@@ -2280,6 +2280,60 @@ mod f005 {
             [(r0, "failed"), (r1, "pending")]
         );
         assert_eq!(db.cctp_relay_intents_for_part(p1).unwrap().len(), 1);
+
+        // T-005-09: what the relay loop reads and counts.
+        assert!(db
+            .attested_cctp_parts_for_destination("polygon")
+            .unwrap()
+            .is_empty());
+        for (p, n) in [(p1, "0xrelaynonce1"), (p0, "0xrelaynonce0")] {
+            assert!(db.mark_cctp_part_burned(p, &burn()).unwrap());
+            assert!(db
+                .record_cctp_attestation(p, &attestation(n, &format!("relay-{n}")))
+                .unwrap());
+        }
+        assert_eq!(
+            db.attested_cctp_parts_for_destination("polygon")
+                .unwrap()
+                .iter()
+                .map(|p| p.id)
+                .collect::<Vec<_>>(),
+            [p0, p1],
+            "oldest first"
+        );
+        assert!(db
+            .attested_cctp_parts_for_destination("othernet")
+            .unwrap()
+            .is_empty());
+        assert_eq!(db.highest_cctp_relay_nonce("polygon").unwrap(), Some(7));
+        assert_eq!(db.highest_cctp_relay_nonce("nowhere").unwrap(), None);
+        assert_eq!(db.bump_cctp_relay_intent_passes(r1).unwrap(), 1);
+        assert_eq!(db.bump_cctp_relay_intent_passes(r1).unwrap(), 2);
+        assert_eq!(db.note_cctp_relay_nonce_used_block(r1, 50).unwrap(), 50);
+        assert_eq!(
+            db.note_cctp_relay_nonce_used_block(r1, 60).unwrap(),
+            50,
+            "the first sighting stays"
+        );
+        let open = db.open_cctp_relay_intent("polygon").unwrap().unwrap();
+        assert_eq!((open.passes, open.gone_block), (2, 50));
+        db.set_cctp_relay_intent_signed(r1, 8, &tx("0xc")).unwrap();
+        let open = db.open_cctp_relay_intent("polygon").unwrap().unwrap();
+        assert_eq!(
+            (open.passes, open.gone_block),
+            (0, 0),
+            "a new signature resets them"
+        );
+        assert_eq!(db.highest_cctp_relay_nonce("polygon").unwrap(), Some(8));
+        // Minted parts are not the relayer's any more (and leave no attested
+        // part behind for the tests that share this store).
+        for p in [p0, p1] {
+            assert!(db.record_cctp_mint(p, &mint()).unwrap());
+        }
+        assert!(db
+            .attested_cctp_parts_for_destination("polygon")
+            .unwrap()
+            .is_empty());
     }
 
     /// REQ-SW-19: the startup check, over the store and the loaded config.

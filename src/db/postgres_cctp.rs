@@ -308,6 +308,18 @@ impl PostgresBackend {
         rows.iter().map(part_from_row).collect()
     }
 
+    pub fn attested_cctp_parts_for_destination(&self, destination: &str) -> Result<Vec<CctpPart>> {
+        let mut guard = self.conn()?;
+        let rows = guard.client().query(
+            &format!(
+                "SELECT {PART_COLUMNS} FROM cctp_parts
+                 WHERE destination = $1 AND state = 'attested' ORDER BY id"
+            ),
+            &[&destination],
+        )?;
+        rows.iter().map(part_from_row).collect()
+    }
+
     pub fn mark_cctp_part_burned(&self, id: i64, burn: &BurnRecord) -> Result<bool> {
         let mut guard = self.conn()?;
         let n = guard.client().execute(
@@ -495,6 +507,38 @@ impl PostgresBackend {
             &[&chain],
         )?;
         row.as_ref().map(relay_from_row).transpose()
+    }
+
+    pub fn bump_cctp_relay_intent_passes(&self, id: i64) -> Result<u64> {
+        let mut guard = self.conn()?;
+        let row = guard.client().query_one(
+            "UPDATE cctp_relay_intents SET passes = passes + 1 WHERE id = $1 RETURNING passes",
+            &[&id],
+        )?;
+        let passes: i64 = row.get(0);
+        Ok(passes as u64)
+    }
+
+    pub fn note_cctp_relay_nonce_used_block(&self, id: i64, block: u64) -> Result<u64> {
+        let mut guard = self.conn()?;
+        let row = guard.client().query_one(
+            "UPDATE cctp_relay_intents
+             SET gone_block = CASE WHEN gone_block = 0 THEN $2 ELSE gone_block END
+             WHERE id = $1 RETURNING gone_block",
+            &[&id, &(block as i64)],
+        )?;
+        let first: i64 = row.get(0);
+        Ok(first as u64)
+    }
+
+    pub fn highest_cctp_relay_nonce(&self, chain: &str) -> Result<Option<u64>> {
+        let mut guard = self.conn()?;
+        let row = guard.client().query_one(
+            "SELECT MAX(nonce) FROM cctp_relay_intents WHERE chain = $1",
+            &[&chain],
+        )?;
+        let n: Option<i64> = row.get(0);
+        Ok(n.map(|n| n as u64))
     }
 
     pub fn cctp_relay_intents_for_part(&self, part_id: i64) -> Result<Vec<RelayIntent>> {

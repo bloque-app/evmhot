@@ -581,6 +581,19 @@ impl CctpChain {
         number
     }
 
+    /// Drops a pooled transaction, as a node that evicts it from its mempool:
+    /// it is gone until someone sends it again.
+    pub fn evict(&mut self, hash: B256) -> bool {
+        let before = self.pending.len();
+        self.pending.retain(|p| p.hash != hash);
+        self.pending.len() != before
+    }
+
+    /// Whether a transaction waits in the pool.
+    pub fn is_pending(&self, hash: B256) -> bool {
+        self.pending.iter().any(|p| p.hash == hash)
+    }
+
     /// Puts a pooled transaction first, as on a competing chain that saw it
     /// earlier (for reorganisations that change the order).
     pub fn prioritize(&mut self, hash: B256) {
