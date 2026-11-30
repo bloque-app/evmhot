@@ -489,6 +489,7 @@ fn target_for(
             per_transfer: false,
             notify_url: None,
             notify_token_env: None,
+            cctp: None,
         };
         build(&mut target);
         chain.token_targets.insert(token, target);
@@ -931,6 +932,7 @@ async fn req_sw_6_hold_detects_and_notifies_but_never_sweeps_then_releases() {
                 per_transfer: false,
                 notify_url: None,
                 notify_token_env: None,
+                cctp: None,
             },
         );
     };
@@ -950,6 +952,44 @@ async fn req_sw_6_hold_detects_and_notifies_but_never_sweeps_then_releases() {
     assert_eq!(fx.detected(), 0);
     let payload = fx.swept_webhook(&key).expect("released deposit is swept");
     assert_eq!(payload["sweeps"][0]["sweep_amount"], "900");
+}
+
+/// REQ-SW-16 is not built in the sweeper yet: a cctp_burn token's deposits are
+/// held, and nothing is sent, counted or marked swept.
+#[tokio::test]
+async fn req_sw_16_a_cctp_burn_token_is_held_until_the_burn_is_built() {
+    let fx = fixture();
+    fx.token_deposit("0xaaa", 1, "900", Some(SENDER_A));
+    let tx = sweep_tx(9);
+    let rpc = Rpc::start(
+        900,
+        vec![tx.clone()],
+        vec![(
+            tx.clone(),
+            ok_receipt(&tx, 11, 1, TOKEN, &fx.addr, TARGET_A, 900),
+        )],
+    )
+    .await;
+    let cctp = |chain: &mut crate::config::ChainConfig| {
+        let chains = parse_chains_toml(include_str!("../tests/fixtures/cctp_burn/valid.toml"))
+            .expect("valid fixture loads");
+        let target = chains[0].token_targets.values().next().unwrap().clone();
+        assert_eq!(target.kind, TargetKind::CctpBurn);
+        chain.token_targets.insert(TOKEN.to_lowercase(), target);
+    };
+    let held = fx.sweeper(&rpc, cctp);
+    for _ in 0..3 {
+        held.process_deposits_n(2).await.unwrap();
+    }
+    assert_eq!(rpc.sent(), 0);
+    assert_eq!(fx.detected(), 1);
+    assert_eq!(
+        fx.db
+            .get_sweep_failure_count(TEST_CHAIN, "0xaaa:1")
+            .unwrap(),
+        0
+    );
+    assert!(fx.swept_webhook("0xaaa:1").is_none());
 }
 
 // ---------------------------------------------------------------- REQ-SW-7

@@ -340,6 +340,15 @@ impl Sweeper {
                 self.fail_keys(std::slice::from_ref(&deposit.key)).await?;
                 continue;
             }
+            if self.chain.target_for_token(&deposit.token_address).kind == TargetKind::CctpBurn {
+                // REQ-SW-16 is not built in the sweeper yet (F-005 T-005-04): a
+                // cctp_burn target is detected and notified, and nothing moves.
+                info!(
+                    "[{}] Holding ERC20 deposit {} (token {} target is cctp_burn, not built in the sweeper)",
+                    self.chain.name, deposit.key, deposit.token_address
+                );
+                continue;
+            }
             if self.chain.target_for_token(&deposit.token_address).kind == TargetKind::Hold {
                 // REQ-SW-6: detected and notified, never swept; a later change of
                 // the target's kind releases it.

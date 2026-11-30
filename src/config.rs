@@ -36,6 +36,9 @@ pub enum TargetKind {
     /// No sweep: deposits are detected and notified, and stay where they are
     /// until the target's kind changes (amendment 0003).
     Hold,
+    /// Burn the token over Circle's CCTP V2 and mint it to a recipient on
+    /// another configured network (amendment 0008, `REQ-SW-16`).
+    CctpBurn,
 }
 
 /// A `[chains.token_targets."0x..."]` table, as written.
@@ -68,6 +71,176 @@ pub struct TokenTargetRaw {
     /// Name of the environment variable that holds that bearer token.
     #[serde(default)]
     pub notify_token_env: Option<String>,
+    // The keys below are for kind "cctp_burn" only (REQ-SW-16, REQ-SW-19).
+    /// CCTP V2 `TokenMessengerV2` on this network.
+    #[serde(default)]
+    pub token_messenger: Option<String>,
+    /// CCTP V2 `MessageTransmitterV2` on the destination.
+    #[serde(default)]
+    pub message_transmitter: Option<String>,
+    /// The destination network's name; must be a configured network.
+    #[serde(default)]
+    pub destination: Option<String>,
+    /// The token the mint pays on the destination.
+    #[serde(default)]
+    pub destination_token: Option<String>,
+    #[serde(default)]
+    pub source_domain: Option<u32>,
+    #[serde(default)]
+    pub destination_domain: Option<u32>,
+    /// The address the mint pays on the destination.
+    #[serde(default)]
+    pub mint_recipient: Option<String>,
+    /// Circle's attestation API base URL.
+    #[serde(default)]
+    pub attestation_url: Option<String>,
+    /// Default 2000 (standard transfer).
+    #[serde(default)]
+    pub min_finality_threshold: Option<u32>,
+    /// In the token's minor units; default 0.
+    #[serde(default)]
+    pub max_fee: Option<String>,
+    /// Webhook URLs (origin and exact path) of the registrations it serves.
+    #[serde(default)]
+    pub clients: Option<Vec<String>>,
+    /// `"hold"` or a target table that is not `cctp_burn`.
+    #[serde(default)]
+    pub others: Option<OthersRaw>,
+}
+
+/// `others` as written: the keyword `"hold"`, or a full target table.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum OthersRaw {
+    Keyword(String),
+    Table(Box<TokenTargetRaw>),
+}
+
+impl TokenTargetRaw {
+    /// The names of the `cctp_burn`-only keys this table sets.
+    fn cctp_keys_set(&self) -> Vec<&'static str> {
+        let set = [
+            ("token_messenger", self.token_messenger.is_some()),
+            ("message_transmitter", self.message_transmitter.is_some()),
+            ("destination", self.destination.is_some()),
+            ("destination_token", self.destination_token.is_some()),
+            ("source_domain", self.source_domain.is_some()),
+            ("destination_domain", self.destination_domain.is_some()),
+            ("mint_recipient", self.mint_recipient.is_some()),
+            ("attestation_url", self.attestation_url.is_some()),
+            (
+                "min_finality_threshold",
+                self.min_finality_threshold.is_some(),
+            ),
+            ("max_fee", self.max_fee.is_some()),
+            ("clients", self.clients.is_some()),
+            ("others", self.others.is_some()),
+        ];
+        set.into_iter()
+            .filter(|(_, s)| *s)
+            .map(|(k, _)| k)
+            .collect()
+    }
+}
+
+/// The standard-transfer finality threshold, and the only one built.
+pub const CCTP_STANDARD_FINALITY: u32 = 2000;
+
+/// A registration client of a `cctp_burn` target: a webhook URL's normalized
+/// origin and its exact path (`REQ-SW-19`, amendment 0008 A1a).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientUrl {
+    /// `scheme://host[:port]`: scheme and host in lowercase (IDNA for a
+    /// non-ASCII host), the port dropped when it is the scheme's default.
+    pub origin: String,
+    /// The path as the URL parser leaves it, compared exactly. `/` is the
+    /// root; any other path has no trailing slash.
+    pub path: String,
+}
+
+impl ClientUrl {
+    /// A configured client. Refuses what could never match a registration or
+    /// would match more than one path: a non-http(s) scheme, credentials, a
+    /// query or fragment (even an empty one), a trailing slash after the
+    /// root, or no host.
+    pub fn parse_config(raw: &str) -> Result<Self> {
+        let url = url::Url::parse(raw).with_context(|| format!("not a URL: {raw}"))?;
+        if raw.contains('?') || raw.contains('#') {
+            bail!("{raw}: a client URL has no query or fragment");
+        }
+        if url.path().len() > 1 && url.path().ends_with('/') {
+            bail!("{raw}: a client URL's path has no trailing slash");
+        }
+        Self::from_url(&url).with_context(|| {
+            format!("{raw}: a client URL is http(s), with a host and no credentials")
+        })
+    }
+
+    /// A registration's webhook URL in comparable form; `None` when it is
+    /// not one that can match any client (not http(s), credentials, a query
+    /// or a fragment).
+    pub fn of_registration(raw: &str) -> Option<Self> {
+        if raw.contains('?') || raw.contains('#') {
+            return None;
+        }
+        Self::from_url(&url::Url::parse(raw).ok()?)
+    }
+
+    fn from_url(url: &url::Url) -> Option<Self> {
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return None;
+        }
+        let host = url.host_str().filter(|h| !h.is_empty())?;
+        let origin = match url.port() {
+            Some(port) => format!("{}://{host}:{port}", url.scheme()),
+            None => format!("{}://{host}", url.scheme()),
+        };
+        Some(Self {
+            origin,
+            path: url.path().to_string(),
+        })
+    }
+
+    /// Whether a registration's webhook URL is this client: the same origin
+    /// and exactly the same path. Another path on the origin is not a match.
+    pub fn matches(&self, registration_url: &str) -> bool {
+        Self::of_registration(registration_url).as_ref() == Some(self)
+    }
+}
+
+impl std::fmt::Display for ClientUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}{}", self.origin, self.path)
+    }
+}
+
+/// The keys of a `cctp_burn` target (`REQ-SW-16`, `REQ-SW-19`), validated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CctpBurnTarget {
+    /// `TokenMessengerV2` on this network.
+    pub token_messenger: Address,
+    /// `MessageTransmitterV2` on the destination.
+    pub message_transmitter: Address,
+    /// The destination network's name.
+    pub destination: String,
+    pub destination_token: Address,
+    pub source_domain: u32,
+    pub destination_domain: u32,
+    pub mint_recipient: Address,
+    /// Without a trailing slash.
+    pub attestation_url: String,
+    pub min_finality_threshold: u32,
+    pub max_fee: U256,
+    /// The registrations this target serves, never empty.
+    pub clients: Vec<ClientUrl>,
+    /// Where every other registration's deposits of the token go: a `hold`
+    /// target or a non-`cctp_burn` target.
+    pub others: Box<SweepTarget>,
 }
 
 /// A validated sweep target for one token.
@@ -85,6 +258,8 @@ pub struct SweepTarget {
     /// environment variable `notify_token_env` names, never kept in the config.
     pub notify_url: Option<String>,
     pub notify_token_env: Option<String>,
+    /// The `cctp_burn` keys; `Some` exactly when `kind` is `CctpBurn`.
+    pub cctp: Option<CctpBurnTarget>,
 }
 
 impl SweepTarget {
@@ -99,6 +274,36 @@ impl SweepTarget {
             per_transfer: false,
             notify_url: None,
             notify_token_env: None,
+            cctp: None,
+        }
+    }
+
+    fn hold() -> Self {
+        Self {
+            kind: TargetKind::Hold,
+            address: None,
+            ..Self::plain(String::new())
+        }
+    }
+
+    /// Whether a registration's webhook URL is one of this target's clients.
+    /// Only a `cctp_burn` target has clients.
+    pub fn serves_client(&self, registration_url: &str) -> bool {
+        self.cctp.as_ref().is_some_and(|c| {
+            c.clients
+                .iter()
+                .any(|client| client.matches(registration_url))
+        })
+    }
+
+    /// The target a deposit of this registration routes to (`REQ-SW-2`,
+    /// `REQ-SW-19`). A target that is not `cctp_burn` serves everyone. A
+    /// `cctp_burn` target serves its listed clients; every other registration
+    /// gets its `others` target, never the network's default target.
+    pub fn route_for(&self, registration_url: &str) -> &SweepTarget {
+        match &self.cctp {
+            Some(cctp) if !self.serves_client(registration_url) => &cctp.others,
+            _ => self,
         }
     }
 }
@@ -330,6 +535,19 @@ impl ChainConfig {
         SweepTarget::plain(normalize_token_address(self.treasury_for_token(&token)))
     }
 
+    /// The sweep target for a token's deposit made by one registration
+    /// (`REQ-SW-2`, `REQ-SW-19`): `target_for_token`, then, for a `cctp_burn`
+    /// target, its client list decides between it and its `others`.
+    pub fn target_for_registration(
+        &self,
+        token_address: &str,
+        registration_url: &str,
+    ) -> SweepTarget {
+        self.target_for_token(token_address)
+            .route_for(registration_url)
+            .clone()
+    }
+
     /// Stable lines describing native + per-token sweep destinations, for boot logs.
     pub fn sweep_route_log_lines(&self) -> Vec<String> {
         let mut lines = Vec::with_capacity(1 + self.allowed_token_addresses.len());
@@ -340,6 +558,16 @@ impl ChainConfig {
             if let Some(target) = self.token_targets.get(token) {
                 let mut line = match (&target.kind, &target.address) {
                     (TargetKind::Hold, _) => format!("{token} -> hold (token_targets)"),
+                    (TargetKind::CctpBurn, _) => match &target.cctp {
+                        Some(c) => format!(
+                            "{token} -> cctp_burn to {} {} (token_targets; {} client(s); others: {})",
+                            c.destination,
+                            c.mint_recipient.to_string().to_lowercase(),
+                            c.clients.len(),
+                            if c.others.kind == TargetKind::Hold { "hold" } else { "transfer" },
+                        ),
+                        None => format!("{token} -> cctp_burn (token_targets)"),
+                    },
                     (TargetKind::Transfer, address) => format!(
                         "{token} -> {} (token_targets)",
                         address.as_deref().unwrap_or("")
@@ -554,118 +782,12 @@ pub fn parse_chains_toml(content: &str) -> Result<Vec<ChainConfig>> {
             if token_treasuries.contains_key(&token_norm) {
                 bail!("{field} is also listed in token_treasuries; use one or the other");
             }
-            let min = table
-                .min
-                .as_deref()
-                .map(|v| parse_u256_str(v, &format!("{field}.min")))
-                .transpose()?;
-            let max = table
-                .max
-                .as_deref()
-                .map(|v| parse_u256_str(v, &format!("{field}.max")))
-                .transpose()?;
-            if table.per_transfer && table.per_sender {
-                bail!("{field}: per_transfer and per_sender cannot both be set (per_transfer is the stricter)");
-            }
-            if table.per_transfer {
-                // Every stored deposit must be sweepable alone: none may be
-                // below the target's minimum (REQ-DT-4 skips what is below the
-                // detection minimum, so only that is ever stored).
-                let detection_min = per_token
-                    .get(&token_norm)
-                    .copied()
-                    .unwrap_or(min_deposit_default);
-                // The even split of a deposit above `max` has parts of at least
-                // (max + 1) / 2, so none falls below `min` only if 2 * min <= max + 1.
-                if let (Some(min), Some(max)) = (min, max) {
-                    if min + min > max + U256::from(1u8) {
-                        bail!(
-                            "{field}: per_transfer splits a deposit above max ({max}) evenly, so \
-                             min ({min}) must be at most (max + 1) / 2, or a part could fall below it"
-                        );
-                    }
-                }
-                if let Some(min) = min {
-                    if min > detection_min {
-                        bail!(
-                            "{field}: per_transfer needs min ({min}) at or below the token's detection \
-                             minimum ({detection_min}; min_deposits or min_deposit_default), or a \
-                             deposit could be stored that can never be swept alone"
-                        );
-                    }
-                }
-            }
-            let (notify_url, notify_token_env) = match (&table.notify_url, &table.notify_token_env)
-            {
-                (None, None) => (None, None),
-                (Some(url), env) => {
-                    let url = url.trim();
-                    if !(url.starts_with("http://") || url.starts_with("https://")) {
-                        bail!("{field}.notify_url must be an http(s) URL");
-                    }
-                    let Some(env) = env.as_deref().map(str::trim).filter(|e| !e.is_empty()) else {
-                        bail!("{field}: notify_url needs notify_token_env, the name of the variable holding its bearer token");
-                    };
-                    // Startup fails rather than deliver unauthenticated.
-                    if std::env::var(env)
-                        .map(|v| v.trim().is_empty())
-                        .unwrap_or(true)
-                    {
-                        bail!("{field}: notify_url is set but the environment variable {env} is empty or unset");
-                    }
-                    (Some(url.to_string()), Some(env.to_string()))
-                }
-                (None, Some(_)) => bail!("{field}: notify_token_env without notify_url"),
-            };
-            if max == Some(U256::ZERO) {
-                bail!("{field}.max must be greater than zero");
-            }
-            if let (Some(min), Some(max)) = (min, max) {
-                if min > max {
-                    bail!("{field}: min ({min}) is greater than max ({max})");
-                }
-            }
-            let address = match table.kind {
-                TargetKind::Transfer => {
-                    let Some(address) = table.address.as_deref() else {
-                        bail!("{field}: kind \"transfer\" requires an address");
-                    };
-                    let address = address.trim();
-                    Address::from_str(address)
-                        .with_context(|| format!("{field}: invalid address: {address}"))?;
-                    Some(normalize_token_address(address))
-                }
-                TargetKind::Hold => {
-                    if table.address.is_some()
-                        || table.min.is_some()
-                        || table.max.is_some()
-                        || table.admits_only
-                        || table.per_sender
-                        || table.per_transfer
-                        || table.notify_url.is_some()
-                    {
-                        bail!(
-                            "{field}: kind \"hold\" takes no address, bounds or flags; \
-                             set a transfer target to release held deposits"
-                        );
-                    }
-                    None
-                }
-            };
-            token_targets.insert(
-                token_norm,
-                SweepTarget {
-                    kind: table.kind,
-                    address,
-                    min,
-                    max,
-                    admits_only: table.admits_only,
-                    per_sender: table.per_sender,
-                    per_transfer: table.per_transfer,
-                    notify_url,
-                    notify_token_env,
-                },
-            );
+            let detection_min = per_token
+                .get(&token_norm)
+                .copied()
+                .unwrap_or(min_deposit_default);
+            let target = build_target(&field, table, detection_min, false)?;
+            token_targets.insert(token_norm, target);
         }
         check_admits_only(
             &raw.name,
@@ -700,6 +822,23 @@ pub fn parse_chains_toml(content: &str) -> Result<Vec<ChainConfig>> {
                 raw.block_offset_from_head
             ));
         }
+        // REQ-SW-16/17: the sender check reads on two of the network's endpoints.
+        let mut cctp_tokens: Vec<&String> = token_targets
+            .iter()
+            .filter(|(_, t)| t.kind == TargetKind::CctpBurn)
+            .map(|(k, _)| k)
+            .collect();
+        cctp_tokens.sort();
+        if let Some(token) = cctp_tokens.first() {
+            if rpc_urls.len() < 2 {
+                bail!(
+                    "Chain '{}': token_targets[{token}] is a cctp_burn target, so the network needs at \
+                     least two RPC endpoints (rpc_url and rpc_urls) for the sender check (REQ-SW-17); it has {}",
+                    raw.name,
+                    rpc_urls.len()
+                );
+            }
+        }
         let faucet_low_balance = resolve_faucet_low_balance(
             &raw.name,
             raw.faucet_low_balance.as_deref(),
@@ -731,7 +870,327 @@ pub fn parse_chains_toml(content: &str) -> Result<Vec<ChainConfig>> {
         });
     }
 
+    check_cctp_destinations(&chains)?;
     Ok(chains)
+}
+
+/// One token target, as written, validated (`REQ-SW-6` to `REQ-SW-8`,
+/// `REQ-SW-15`, `REQ-SW-16`, `REQ-SW-19`). `is_others` marks the table under a
+/// `cctp_burn` target's `others`, which cannot itself be `cctp_burn`.
+fn build_target(
+    field: &str,
+    table: &TokenTargetRaw,
+    detection_min: U256,
+    is_others: bool,
+) -> Result<SweepTarget> {
+    let min = table
+        .min
+        .as_deref()
+        .map(|v| parse_u256_str(v, &format!("{field}.min")))
+        .transpose()?;
+    let max = table
+        .max
+        .as_deref()
+        .map(|v| parse_u256_str(v, &format!("{field}.max")))
+        .transpose()?;
+    if table.kind != TargetKind::CctpBurn {
+        let keys = table.cctp_keys_set();
+        if !keys.is_empty() {
+            bail!(
+                "{field}: {} only for kind \"cctp_burn\"",
+                keys.iter()
+                    .map(|k| format!("`{k}` is"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+    }
+    if table.kind == TargetKind::CctpBurn && is_others {
+        bail!("{field}: `others` cannot be a cctp_burn target (REQ-SW-19)");
+    }
+    if table.per_transfer && table.per_sender {
+        bail!("{field}: per_transfer and per_sender cannot both be set (per_transfer is the stricter)");
+    }
+    if table.per_transfer {
+        // Every stored deposit must be sweepable alone: none may be
+        // below the target's minimum (REQ-DT-4 skips what is below the
+        // detection minimum, so only that is ever stored).
+        // The even split of a deposit above `max` has parts of at least
+        // (max + 1) / 2, so none falls below `min` only if 2 * min <= max + 1.
+        if let (Some(min), Some(max)) = (min, max) {
+            if min + min > max + U256::from(1u8) {
+                bail!(
+                    "{field}: per_transfer splits a deposit above max ({max}) evenly, so \
+                     min ({min}) must be at most (max + 1) / 2, or a part could fall below it"
+                );
+            }
+        }
+        if let Some(min) = min {
+            if min > detection_min {
+                bail!(
+                    "{field}: per_transfer needs min ({min}) at or below the token's detection \
+                     minimum ({detection_min}; min_deposits or min_deposit_default), or a \
+                     deposit could be stored that can never be swept alone"
+                );
+            }
+        }
+    }
+    let (notify_url, notify_token_env) = match (&table.notify_url, &table.notify_token_env) {
+        (None, None) => (None, None),
+        (Some(url), env) => {
+            let url = url.trim();
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                bail!("{field}.notify_url must be an http(s) URL");
+            }
+            let Some(env) = env.as_deref().map(str::trim).filter(|e| !e.is_empty()) else {
+                bail!("{field}: notify_url needs notify_token_env, the name of the variable holding its bearer token");
+            };
+            // Startup fails rather than deliver unauthenticated.
+            if std::env::var(env)
+                .map(|v| v.trim().is_empty())
+                .unwrap_or(true)
+            {
+                bail!("{field}: notify_url is set but the environment variable {env} is empty or unset");
+            }
+            (Some(url.to_string()), Some(env.to_string()))
+        }
+        (None, Some(_)) => bail!("{field}: notify_token_env without notify_url"),
+    };
+    if max == Some(U256::ZERO) {
+        bail!("{field}.max must be greater than zero");
+    }
+    if let (Some(min), Some(max)) = (min, max) {
+        if min > max {
+            bail!("{field}: min ({min}) is greater than max ({max})");
+        }
+    }
+    let mut cctp = None;
+    let address = match table.kind {
+        TargetKind::Transfer => {
+            let Some(address) = table.address.as_deref() else {
+                bail!("{field}: kind \"transfer\" requires an address");
+            };
+            let address = address.trim();
+            Address::from_str(address)
+                .with_context(|| format!("{field}: invalid address: {address}"))?;
+            Some(normalize_token_address(address))
+        }
+        TargetKind::Hold => {
+            if table.address.is_some()
+                || table.min.is_some()
+                || table.max.is_some()
+                || table.admits_only
+                || table.per_sender
+                || table.per_transfer
+                || table.notify_url.is_some()
+            {
+                bail!(
+                    "{field}: kind \"hold\" takes no address, bounds or flags; \
+                     set a transfer target to release held deposits"
+                );
+            }
+            None
+        }
+        TargetKind::CctpBurn => {
+            if table.address.is_some() {
+                bail!("{field}: kind \"cctp_burn\" takes no address; the mint pays mint_recipient");
+            }
+            if table.per_sender {
+                bail!("{field}: kind \"cctp_burn\" is per_transfer, not per_sender (REQ-SW-6)");
+            }
+            if !table.per_transfer {
+                bail!("{field}: kind \"cctp_burn\" requires per_transfer = true (REQ-SW-6, REQ-SW-15)");
+            }
+            if max.is_none() {
+                bail!("{field}.max is required for kind \"cctp_burn\" (REQ-SW-6)");
+            }
+            cctp = Some(build_cctp(field, table, detection_min)?);
+            None
+        }
+    };
+    Ok(SweepTarget {
+        kind: table.kind,
+        address,
+        min,
+        max,
+        admits_only: table.admits_only,
+        per_sender: table.per_sender,
+        per_transfer: table.per_transfer,
+        notify_url,
+        notify_token_env,
+        cctp,
+    })
+}
+
+fn required<'a>(field: &str, key: &str, value: &'a Option<String>) -> Result<&'a str> {
+    match value.as_deref().map(str::trim) {
+        Some(v) if !v.is_empty() => Ok(v),
+        _ => bail!("{field}.{key} is required for kind \"cctp_burn\" (REQ-SW-16)"),
+    }
+}
+
+fn required_address(field: &str, key: &str, value: &Option<String>) -> Result<Address> {
+    let v = required(field, key, value)?;
+    let address =
+        Address::from_str(v).with_context(|| format!("{field}.{key}: invalid address: {v}"))?;
+    if address == Address::ZERO {
+        bail!("{field}.{key} must not be the zero address");
+    }
+    Ok(address)
+}
+
+/// The keys of a `cctp_burn` table (`REQ-SW-16`, `REQ-SW-19`); the checks that
+/// need only this table. What needs other chains runs in
+/// `check_cctp_destinations`.
+fn build_cctp(field: &str, table: &TokenTargetRaw, detection_min: U256) -> Result<CctpBurnTarget> {
+    let token_messenger = required_address(field, "token_messenger", &table.token_messenger)?;
+    let message_transmitter =
+        required_address(field, "message_transmitter", &table.message_transmitter)?;
+    let destination = required(field, "destination", &table.destination)?.to_string();
+    let destination_token = required_address(field, "destination_token", &table.destination_token)?;
+    let mint_recipient = required_address(field, "mint_recipient", &table.mint_recipient)?;
+    let Some(source_domain) = table.source_domain else {
+        bail!("{field}.source_domain is required for kind \"cctp_burn\" (REQ-SW-16)");
+    };
+    let Some(destination_domain) = table.destination_domain else {
+        bail!("{field}.destination_domain is required for kind \"cctp_burn\" (REQ-SW-16)");
+    };
+    if source_domain == destination_domain {
+        bail!("{field}: source_domain and destination_domain are both {source_domain}");
+    }
+    let attestation_url = required(field, "attestation_url", &table.attestation_url)?;
+    if !(attestation_url.starts_with("https://") || attestation_url.starts_with("http://"))
+        || url::Url::parse(attestation_url).is_err()
+    {
+        bail!("{field}.attestation_url must be an http(s) URL");
+    }
+    let attestation_url = attestation_url.trim_end_matches('/').to_string();
+    let min_finality_threshold = table
+        .min_finality_threshold
+        .unwrap_or(CCTP_STANDARD_FINALITY);
+    // Only standard transfers with a zero maximum fee are built (amendment 0008 A1).
+    if min_finality_threshold < CCTP_STANDARD_FINALITY {
+        bail!(
+            "{field}.min_finality_threshold is {min_finality_threshold}: only standard transfers \
+             ({CCTP_STANDARD_FINALITY}) are built"
+        );
+    }
+    let max_fee = parse_u256_str(
+        table.max_fee.as_deref().unwrap_or("0"),
+        &format!("{field}.max_fee"),
+    )?;
+    if !max_fee.is_zero() {
+        bail!("{field}.max_fee must be 0: only standard transfers with no fee are built");
+    }
+    let Some(raw_clients) = table.clients.as_ref().filter(|c| !c.is_empty()) else {
+        bail!("{field}.clients is required and must not be empty (REQ-SW-19)");
+    };
+    let mut clients: Vec<ClientUrl> = Vec::with_capacity(raw_clients.len());
+    for raw in raw_clients {
+        let client = ClientUrl::parse_config(raw)
+            .with_context(|| format!("{field}.clients: invalid entry"))?;
+        if clients.contains(&client) {
+            bail!("{field}.clients lists {client} twice");
+        }
+        clients.push(client);
+    }
+    let others = match &table.others {
+        None => bail!(
+            "{field}.others is required (REQ-SW-19): \"hold\", or a target table that is not cctp_burn"
+        ),
+        Some(OthersRaw::Keyword(k)) if k == "hold" => SweepTarget::hold(),
+        Some(OthersRaw::Keyword(k)) => bail!(
+            "{field}.others is \"{k}\": use \"hold\" or a target table that is not cctp_burn"
+        ),
+        Some(OthersRaw::Table(t)) => {
+            build_target(&format!("{field}.others"), t, detection_min, true)?
+        }
+    };
+    Ok(CctpBurnTarget {
+        token_messenger,
+        message_transmitter,
+        destination,
+        destination_token,
+        source_domain,
+        destination_domain,
+        mint_recipient,
+        attestation_url,
+        min_finality_threshold,
+        max_fee,
+        clients,
+        others: Box::new(others),
+    })
+}
+
+/// `REQ-SW-16` at load, the checks that read other networks: the destination
+/// is a configured network, and when it configures the mint recipient as the
+/// target for the destination token, the `cctp_burn` target admits only the
+/// token and its bounds lie within that target's.
+fn check_cctp_destinations(chains: &[ChainConfig]) -> Result<()> {
+    for chain in chains {
+        let mut tokens: Vec<&String> = chain.token_targets.keys().collect();
+        tokens.sort();
+        for token in tokens {
+            let target = &chain.token_targets[token];
+            let Some(cctp) = target.cctp.as_ref() else {
+                continue;
+            };
+            let field = format!("Chain '{}': token_targets[{token}]", chain.name);
+            if cctp.destination == chain.name {
+                bail!("{field}.destination is this network; it must be another configured network");
+            }
+            let Some(dest) = chains.iter().find(|c| c.name == cctp.destination) else {
+                bail!(
+                    "{field}.destination '{}' is not a configured network",
+                    cctp.destination
+                );
+            };
+            let dest_token = normalize_token_address(&cctp.destination_token.to_string());
+            let recipient = normalize_token_address(&cctp.mint_recipient.to_string());
+            let reserve = dest
+                .token_targets
+                .get(&dest_token)
+                .filter(|t| t.address.as_deref() == Some(recipient.as_str()));
+            let reserve_via_treasury = dest.token_treasuries.get(&dest_token).map(String::as_str)
+                == Some(recipient.as_str())
+                || (!dest.token_targets.contains_key(&dest_token)
+                    && !dest.token_treasuries.contains_key(&dest_token)
+                    && normalize_token_address(&dest.treasury_address) == recipient);
+            if reserve.is_none() && !reserve_via_treasury {
+                continue;
+            }
+            if !target.admits_only {
+                bail!(
+                    "{field}: the mint recipient is also a configured target of '{}' for the \
+                     destination token, so this cctp_burn target must set admits_only = true (REQ-SW-16)",
+                    dest.name
+                );
+            }
+            let Some(reserve) = reserve else {
+                // A plain address has no bounds.
+                continue;
+            };
+            let (min, max) = (target.min.unwrap_or(U256::ZERO), target.max);
+            if let Some(reserve_min) = reserve.min {
+                if min < reserve_min {
+                    bail!(
+                        "{field}.min ({min}) is below the reserve target's min ({reserve_min}) on '{}' (REQ-SW-16)",
+                        dest.name
+                    );
+                }
+            }
+            if let Some(reserve_max) = reserve.max {
+                match max {
+                    Some(max) if max <= reserve_max => {}
+                    _ => bail!(
+                        "{field}.max is above the reserve target's max ({reserve_max}) on '{}' (REQ-SW-16)",
+                        dest.name
+                    ),
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// REQ-SW-8: a target that admits only one token must not receive anything
@@ -745,42 +1204,52 @@ fn check_admits_only(
     token_targets: &HashMap<String, SweepTarget>,
 ) -> Result<()> {
     let default_norm = normalize_token_address(default_target);
-    // Where every token goes (None = held, goes nowhere).
-    let route = |token: &str| -> Option<String> {
+    // Every address a token's deposits can go to: its target, the `others`
+    // target of a cctp_burn target, or else its treasury or the default. A
+    // held target goes nowhere.
+    let routes = |token: &str| -> Vec<String> {
         if let Some(target) = token_targets.get(token) {
-            return target.address.clone();
-        }
-        Some(
-            token_treasuries
-                .get(token)
+            return target
+                .address
+                .iter()
+                .chain(target.cctp.iter().filter_map(|c| c.others.address.as_ref()))
                 .cloned()
-                .unwrap_or_else(|| default_norm.clone()),
-        )
-    };
-    let mut guarded: Vec<(&String, &SweepTarget)> = token_targets
-        .iter()
-        .filter(|(_, t)| t.admits_only)
-        .collect();
-    guarded.sort_by(|a, b| a.0.cmp(b.0));
-    for (token, target) in guarded {
-        let Some(address) = target.address.as_deref() else {
-            continue;
-        };
-        if default_norm == address {
-            bail!(
-                "Chain '{chain}': token_targets[{token}] admits only that token, but address \
-                 {address} is also the network default target, which the native coin and every \
-                 token without a target of its own use"
-            );
+                .collect();
         }
-        let mut others: Vec<&String> = allowed_tokens.iter().filter(|t| *t != token).collect();
-        others.sort();
-        for other in others {
-            if route(other).as_deref() == Some(address) {
+        vec![token_treasuries
+            .get(token)
+            .cloned()
+            .unwrap_or_else(|| default_norm.clone())]
+    };
+    let mut tokens: Vec<&String> = token_targets.keys().collect();
+    tokens.sort();
+    for token in tokens {
+        let target = &token_targets[token];
+        let mut guarded: Vec<(String, &SweepTarget)> =
+            vec![(format!("token_targets[{token}]"), target)];
+        if let Some(cctp) = &target.cctp {
+            guarded.push((format!("token_targets[{token}].others"), &cctp.others));
+        }
+        for (label, t) in guarded {
+            let Some(address) = t.address.as_deref().filter(|_| t.admits_only) else {
+                continue;
+            };
+            if default_norm == address {
                 bail!(
-                    "Chain '{chain}': token_targets[{token}] admits only that token, but token \
-                     {other} is also routed to {address}"
+                    "Chain '{chain}': {label} admits only that token, but address \
+                     {address} is also the network default target, which the native coin and every \
+                     token without a target of its own use"
                 );
+            }
+            let mut others: Vec<&String> = allowed_tokens.iter().filter(|t| *t != token).collect();
+            others.sort();
+            for other in others {
+                if routes(other).iter().any(|a| a == address) {
+                    bail!(
+                        "Chain '{chain}': {label} admits only that token, but token \
+                         {other} is also routed to {address}"
+                    );
+                }
             }
         }
     }
@@ -1161,5 +1630,330 @@ allowed_token_addresses = ["0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"]
             msg.contains("invalid token_treasuries") || msg.contains("not-an-address"),
             "unexpected error: {msg}"
         );
+    }
+
+    // ---- amendment 0008: cctp_burn targets (REQ-SW-16, REQ-SW-19)
+
+    fn fixture_dir() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cctp_burn")
+    }
+
+    fn fixtures_in(dir: &Path) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "toml"))
+            .map(|p| {
+                (
+                    p.file_name().unwrap().to_string_lossy().into_owned(),
+                    std::fs::read_to_string(&p).unwrap(),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    const BASE_USDC: &str = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+
+    fn valid_cctp() -> Vec<ChainConfig> {
+        parse_chains_toml(&std::fs::read_to_string(fixture_dir().join("valid.toml")).unwrap())
+            .unwrap()
+    }
+
+    #[test]
+    fn req_sw_16_valid_examples_load() {
+        let valid: Vec<_> = fixtures_in(&fixture_dir())
+            .into_iter()
+            .filter(|(n, _)| n.starts_with("valid"))
+            .collect();
+        assert!(valid.len() >= 2);
+        for (name, content) in valid {
+            let chains = parse_chains_toml(&content).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+            let target = &chains[0].token_targets[BASE_USDC];
+            assert_eq!(target.kind, TargetKind::CctpBurn, "{name}");
+            assert!(target.per_transfer && target.max.is_some(), "{name}");
+            assert!(target.address.is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn req_sw_16_valid_example_keys() {
+        let chains = valid_cctp();
+        let target = &chains[0].token_targets[BASE_USDC];
+        let c = target.cctp.as_ref().unwrap();
+        assert_eq!(c.destination, "polygon");
+        assert_eq!((c.source_domain, c.destination_domain), (6, 7));
+        assert_eq!(c.min_finality_threshold, CCTP_STANDARD_FINALITY);
+        assert_eq!(c.max_fee, U256::ZERO);
+        assert_eq!(c.attestation_url, "https://attestation.example.invalid");
+        assert_eq!(c.clients.len(), 1);
+        assert_eq!(c.others.kind, TargetKind::Hold);
+        assert_eq!(
+            c.token_messenger,
+            Address::from_str("0x28b5a0e9C621a5BadaA536219b3a228C8168cf5d").unwrap()
+        );
+    }
+
+    /// Every `.invalid` example is refused, and the refusal names what the
+    /// example's first line says it should.
+    #[test]
+    fn req_sw_16_invalid_examples_are_refused_naming_the_field() {
+        let invalid = fixtures_in(&fixture_dir().join("invalid"));
+        assert!(invalid.len() >= 32, "{} examples", invalid.len());
+        for (name, content) in invalid {
+            let expect = content
+                .lines()
+                .next()
+                .and_then(|l| l.strip_prefix("# expect: "))
+                .unwrap_or_else(|| panic!("{name}: first line is `# expect: <text>`"));
+            let err = match parse_chains_toml(&content) {
+                Ok(_) => panic!("{name}: loaded, but must be refused"),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(
+                err.contains(expect),
+                "{name}: expected `{expect}` in: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn req_sw_19_a_cctp_burn_target_is_only_reachable_through_its_token() {
+        // It cannot be a network's default target: the default is
+        // `treasury_address`, an address, and a table only ever applies to the
+        // token that keys it. A token with no table gets the plain default.
+        let chains = valid_cctp();
+        let base = &chains[0];
+        let other = base.target_for_token("0xdac17f958d2ee523a2206206994597c13d831ec7");
+        assert_eq!(other.kind, TargetKind::Transfer);
+        assert_eq!(
+            other.address.as_deref(),
+            Some("0x1111111111111111111111111111111111111111")
+        );
+        assert!(other.cctp.is_none());
+        assert_eq!(base.target_for_token(BASE_USDC).kind, TargetKind::CctpBurn);
+    }
+
+    const CLIENT: &str = "https://client.example.invalid/hooks/reserve";
+
+    #[test]
+    fn req_sw_19_client_matching_normalizes_the_origin() {
+        let client = ClientUrl::parse_config(CLIENT).unwrap();
+        for url in [
+            CLIENT,
+            "HTTPS://Client.Example.INVALID/hooks/reserve",
+            "https://client.example.invalid:443/hooks/reserve",
+            "https://CLIENT.example.invalid:443/hooks/reserve",
+            // Url::parse drops leading and trailing ASCII space, as reqwest does.
+            "  https://client.example.invalid/hooks/reserve  ",
+        ] {
+            assert!(client.matches(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn req_sw_19_client_matching_needs_the_exact_path() {
+        let client = ClientUrl::parse_config(CLIENT).unwrap();
+        for url in [
+            "https://client.example.invalid/hooks/other",
+            "https://client.example.invalid/hooks/reserve/",
+            "https://client.example.invalid/hooks/reserve/extra",
+            "https://client.example.invalid/hooks",
+            "https://client.example.invalid/",
+            "https://client.example.invalid",
+            "https://client.example.invalid/Hooks/reserve",
+            "https://client.example.invalid/hooks/reserve?x=1",
+            "https://client.example.invalid/hooks/reserve?",
+            "https://client.example.invalid/hooks/reserve#frag",
+            // Unicode whitespace is not trimmed: it is delivered to a different path.
+            "https://client.example.invalid/hooks/reserve\u{a0}",
+            "\u{a0}https://client.example.invalid/hooks/reserve",
+        ] {
+            assert!(!client.matches(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn req_sw_19_client_matching_needs_the_same_origin() {
+        let client = ClientUrl::parse_config(CLIENT).unwrap();
+        for url in [
+            "http://client.example.invalid/hooks/reserve",
+            "https://client.example.invalid:8443/hooks/reserve",
+            "https://client.example.invalid:80/hooks/reserve",
+            "https://other.example.invalid/hooks/reserve",
+            "https://sub.client.example.invalid/hooks/reserve",
+            "https://client.example.invalid.evil.invalid/hooks/reserve",
+            "https://user:pw@client.example.invalid/hooks/reserve",
+            "https://user@client.example.invalid/hooks/reserve",
+            "ftp://client.example.invalid/hooks/reserve",
+            "client.example.invalid/hooks/reserve",
+            "",
+            "not a url",
+        ] {
+            assert!(!client.matches(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn req_sw_19_a_non_default_port_is_part_of_the_origin() {
+        let client = ClientUrl::parse_config("http://c.example.invalid:8080/h").unwrap();
+        assert_eq!(client.origin, "http://c.example.invalid:8080");
+        assert!(client.matches("HTTP://C.example.invalid:8080/h"));
+        assert!(!client.matches("http://c.example.invalid/h"));
+        assert!(!client.matches("http://c.example.invalid:80/h"));
+        let default = ClientUrl::parse_config("http://c.example.invalid:80/h").unwrap();
+        assert_eq!(default.origin, "http://c.example.invalid");
+        assert!(default.matches("http://c.example.invalid/h"));
+    }
+
+    #[test]
+    fn req_sw_19_a_non_ascii_host_matches_its_idna_form() {
+        let client = ClientUrl::parse_config("https://b\u{fc}cher.example.invalid/h").unwrap();
+        assert_eq!(client.origin, "https://xn--bcher-kva.example.invalid");
+        assert!(client.matches("https://xn--bcher-kva.example.invalid/h"));
+        assert!(client.matches("https://B\u{dc}CHER.example.invalid/h"));
+    }
+
+    #[test]
+    fn req_sw_19_a_root_path_client_matches_the_root_only() {
+        let client = ClientUrl::parse_config("https://c.example.invalid").unwrap();
+        assert_eq!(client.path, "/");
+        assert!(client.matches("https://c.example.invalid/"));
+        assert!(client.matches("https://c.example.invalid"));
+        assert!(!client.matches("https://c.example.invalid/a"));
+    }
+
+    #[test]
+    fn req_sw_19_a_client_entry_is_refused_when_it_could_match_loosely() {
+        for bad in [
+            "https://c.example.invalid/a/",
+            "https://c.example.invalid/a?x=1",
+            "https://c.example.invalid/a?",
+            "https://c.example.invalid/a#f",
+            "https://c.example.invalid/a#",
+            "ftp://c.example.invalid/a",
+            "https://u:p@c.example.invalid/a",
+            "/just/a/path",
+            "",
+        ] {
+            assert!(ClientUrl::parse_config(bad).is_err(), "{bad}");
+        }
+    }
+
+    fn cctp_with_clients(others: &str) -> SweepTarget {
+        let toml = std::fs::read_to_string(fixture_dir().join("valid.toml"))
+            .unwrap()
+            .replace(
+                "clients = [\"https://client.example.invalid/hooks/reserve\"]",
+                "clients = [\"https://client.example.invalid/hooks/reserve\", \
+                 \"https://client.example.invalid/hooks/other\"]",
+            )
+            .replace("others = \"hold\"\n", others);
+        parse_chains_toml(&toml).unwrap()[0].token_targets[BASE_USDC].clone()
+    }
+
+    #[test]
+    fn req_sw_19_a_listed_client_routes_to_the_cctp_burn_target() {
+        let target = cctp_with_clients("others = \"hold\"\n");
+        for url in [
+            "https://client.example.invalid/hooks/reserve",
+            "https://CLIENT.example.invalid:443/hooks/other",
+        ] {
+            assert!(target.serves_client(url), "{url}");
+            let routed = target.route_for(url);
+            assert_eq!(routed.kind, TargetKind::CctpBurn, "{url}");
+            assert_eq!(routed, &target);
+        }
+    }
+
+    #[test]
+    fn req_sw_19_anyone_else_routes_to_others_never_the_default() {
+        let target = cctp_with_clients("others = \"hold\"\n");
+        for url in [
+            "https://client.example.invalid/hooks/third",
+            "https://client.example.invalid/hooks/reserve/",
+            "https://client.example.invalid/hooks/reserve?x=1",
+            "https://elsewhere.example.invalid/hooks/reserve",
+            "http://client.example.invalid/hooks/reserve",
+            "garbage",
+            "",
+        ] {
+            assert!(!target.serves_client(url), "{url}");
+            let routed = target.route_for(url);
+            assert_eq!(routed.kind, TargetKind::Hold, "{url}");
+            // The network default (treasury_address) is never the answer.
+            assert_ne!(
+                routed.address.as_deref(),
+                Some("0x1111111111111111111111111111111111111111")
+            );
+        }
+    }
+
+    #[test]
+    fn req_sw_19_others_may_be_a_transfer_table() {
+        let toml =
+            std::fs::read_to_string(fixture_dir().join("valid_two_clients_others_table.toml"))
+                .unwrap();
+        let chains = parse_chains_toml(&toml).unwrap();
+        let target = &chains[0].token_targets[BASE_USDC];
+        let routed = target.route_for("https://nobody.example.invalid/x");
+        assert_eq!(routed.kind, TargetKind::Transfer);
+        assert_eq!(
+            routed.address.as_deref(),
+            Some("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+        assert!(target.serves_client("http://other.example.invalid:8080/h"));
+        assert_eq!(
+            chains[0]
+                .target_for_registration(BASE_USDC, "http://other.example.invalid:8080/h")
+                .kind,
+            TargetKind::CctpBurn
+        );
+    }
+
+    #[test]
+    fn req_sw_2_a_target_that_is_not_cctp_burn_serves_everyone() {
+        let chains = valid_cctp();
+        // Polygon's reserve target is a plain transfer.
+        let polygon = &chains[1];
+        let token = "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359";
+        let t = polygon.target_for_registration(token, "https://anyone.example.invalid/x");
+        assert_eq!(t.kind, TargetKind::Transfer);
+        // And a token with no table of its own still gets the default.
+        let d = chains[0].target_for_registration(
+            "0xdac17f958d2ee523a2206206994597c13d831ec7",
+            "https://client.example.invalid/hooks/reserve",
+        );
+        assert_eq!(d.kind, TargetKind::Transfer);
+        assert!(d.cctp.is_none());
+    }
+
+    #[test]
+    fn req_sw_16_cctp_keys_on_other_kinds_are_refused() {
+        let toml = format!(
+            "{ONE_CHAIN}[chains.token_targets.\"0xc2132d05d31c914a87c6611c10748aeb04b58e8f\"]\n\
+             kind = \"transfer\"\naddress = \"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n\
+             destination = \"base\"\n"
+        );
+        let err = parse_chains_toml(&toml).unwrap_err().to_string();
+        assert!(
+            err.contains("`destination` is only for kind \"cctp_burn\""),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn req_sw_16_a_destination_target_that_is_not_the_recipient_sets_no_bounds() {
+        // The destination token's target pays someone else: the bounds and
+        // admission checks do not apply.
+        let toml = std::fs::read_to_string(fixture_dir().join("valid.toml"))
+            .unwrap()
+            .replace("admits_only = true\nothers", "others")
+            .replace(
+                "address = \"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\nadmits_only = true\nmin",
+                "address = \"0xcccccccccccccccccccccccccccccccccccccccc\"\nadmits_only = true\nmin",
+            );
+        parse_chains_toml(&toml).unwrap();
     }
 }

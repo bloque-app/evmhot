@@ -63,6 +63,30 @@ min_deposit_native = "0"
 # [chains.token_targets."0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"]
 # kind = "hold"
 
+# A CCTP burn target (amendment 0008, REQ-SW-16 and REQ-SW-19): Base USDC is burned from the deposit address
+# and minted to the recipient on the destination network. Not built in the sweeper yet. Needs at least two RPC
+# endpoints on this network (rpc_url plus rpc_urls) and a destination that is a configured [[chains]] entry.
+# Full valid and refused examples, one per load-time check: tests/fixtures/cctp_burn/. Hosts below are placeholders;
+# real client URLs live in deployment configuration only.
+# [chains.token_targets."0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"]
+# kind = "cctp_burn"
+# token_messenger = "0x28b5a0e9C621a5BadaA536219b3a228C8168cf5d"      # TokenMessengerV2 on this network
+# message_transmitter = "0x81D40F21F12A8F0E3252Bccb954D722d4c464B64"  # MessageTransmitterV2 on the destination
+# destination = "polygon"                                              # a configured network
+# destination_token = "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359"     # what the mint pays there
+# source_domain = 6                                                    # CCTP domain ids
+# destination_domain = 7
+# mint_recipient = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+# attestation_url = "https://attestation.example.invalid"
+# # min_finality_threshold = 2000   # default; only standard transfers are built
+# # max_fee = "0"                   # default; only a zero fee is built
+# clients = ["https://client.example.invalid/hooks/reserve"]  # origin and exact path; another path is not a match
+# others = "hold"                  # every other registration: "hold", or a target table that is not cctp_burn
+# per_transfer = true              # required
+# max = "10000000000"              # required; at most the burn limit and the reserve target's max
+# min = "1000000"                  # optional; at least the reserve target's min
+# admits_only = true               # required when the destination target for destination_token pays mint_recipient
+
 [[chains]]
 name = "polygon"
 chain_id = 137

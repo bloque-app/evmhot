@@ -73,7 +73,12 @@ impl WebhookDeliverer {
             .build()?;
         let mut notify_tokens = std::collections::HashMap::new();
         for chain in &config.chains {
-            for target in chain.token_targets.values() {
+            // A cctp_burn target's `others` table can carry its own notify_url.
+            let targets = chain
+                .token_targets
+                .values()
+                .flat_map(|t| std::iter::once(t).chain(t.cctp.iter().map(|c| c.others.as_ref())));
+            for target in targets {
                 if let (Some(url), Some(env)) = (&target.notify_url, &target.notify_token_env) {
                     // Config load already refused an empty variable.
                     let token = std::env::var(env)
