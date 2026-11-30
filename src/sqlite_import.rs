@@ -22,11 +22,27 @@ use std::path::Path;
 /// prepare an empty scratch destination for dry runs).
 pub const POSTGRES_SCHEMA_SQL: &str = include_str!("db/postgres_schema.sql");
 
-/// Idempotent: safe to call against an already-bootstrapped database.
+/// Advisory-lock key shared by the schema bootstrap and the SQLite->Postgres
+/// bootstrap migration: two tasks briefly alive during a rolling deploy must not
+/// race either. Arbitrary but stable across deploys.
+pub(crate) const MIGRATION_LOCK_KEY: i64 = 0x65766d5f706731; // "evm_pg1" as bytes
+
+/// Idempotent: safe to call against an already-bootstrapped database, and from
+/// several connections at once. The batch runs under `pg_advisory_lock`
+/// (session-scoped, re-entrant for the same session), because concurrent
+/// `CREATE TABLE IF NOT EXISTS` and function DDL collide in the catalogs.
 pub fn ensure_postgres_schema(client: &mut Client) -> Result<()> {
     client
+        .execute("SELECT pg_advisory_lock($1)", &[&MIGRATION_LOCK_KEY])
+        .context("failed to acquire the schema advisory lock")?;
+    let result = client
         .batch_execute(POSTGRES_SCHEMA_SQL)
-        .context("failed to bootstrap Postgres schema (DDL-capable credentials required)")?;
+        .context("failed to bootstrap Postgres schema (DDL-capable credentials required)");
+    let unlock = client
+        .execute("SELECT pg_advisory_unlock($1)", &[&MIGRATION_LOCK_KEY])
+        .context("failed to release the schema advisory lock");
+    result?;
+    unlock?;
     Ok(())
 }
 

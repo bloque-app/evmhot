@@ -862,6 +862,14 @@ impl Db {
         }
     }
 
+    /// Whether a deposit has a part that may have burned: any part not abandoned.
+    pub fn cctp_deposit_committed(&self, chain: &str, deposit_key: &str) -> Result<bool> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.cctp_deposit_committed(chain, deposit_key),
+            DbInner::Postgres(p) => p.cctp_deposit_committed(chain, deposit_key),
+        }
+    }
+
     /// Records a relay intent (`pending`) before it is signed. The store refuses a
     /// second open one on the destination.
     pub fn create_cctp_relay_intent(&self, new: &NewRelayIntent) -> Result<i64> {

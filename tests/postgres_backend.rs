@@ -2226,7 +2226,7 @@ mod f005 {
         assert!(err.contains("the target is dropped"), "{err}");
         let err = msg(refuse_config_change(db, &base[1..]));
         assert!(err.contains("the target is dropped"), "{err}");
-        // So is any other key: here `others`, and the recipient.
+        // So is any other key: here `others` and `attestation_url`.
         for (from, to, key_name) in [
             (
                 "others = \"hold\"",
@@ -2259,6 +2259,56 @@ mod f005 {
         refuse_config_change(db, &base[1..]).unwrap();
     }
 
+    /// A snapshot stored by an earlier release lacks keys a later one adds: that is
+    /// not a change, so boot is accepted; a key it has is still compared.
+    pub fn assert_old_snapshot_is_accepted(db: &Db) {
+        let base = chains(&[]);
+        let key = usdc_deposit(db, "0xold", 0);
+        let cctp = base[0].target_for_token(BASE_USDC).cctp.unwrap();
+        let mut snapshot = evmhot::cctp_routes::target_snapshot(&cctp);
+        snapshot.as_object_mut().unwrap().remove("max_fee");
+        snapshot.as_object_mut().unwrap().remove("others");
+        db.fix_deposit_route(
+            "base",
+            &key,
+            BASE_USDC,
+            &DepositRoute::cctp_burn(snapshot.to_string()),
+        )
+        .unwrap();
+        let intent = burn_intent(db, &key, 0, 40);
+        db.create_cctp_part(&new_part(&key, 0, intent)).unwrap();
+        refuse_config_change(db, &base).unwrap();
+        assert!(refuse_config_change(db, &chains_with_more_clients()).is_err());
+    }
+
+    /// Amendment A1a: a hold release goes to the stored route, but a stored
+    /// cctp_burn route with no committing part yields to the registration's.
+    pub fn assert_release_follows_commitment(db: &Db) {
+        let base = chains(&[]);
+        let target = base[0].target_for_token(BASE_USDC);
+        let key = usdc_deposit(db, "0xrel", 0);
+        let release = |url: &str| {
+            evmhot::cctp_routes::release_deposit_target(db, "base", &key, &target, url)
+                .unwrap()
+                .0
+        };
+        assert_eq!(release(STRANGER), Some(Route::Others), "nothing stored");
+        let wanted = evmhot::cctp_routes::wanted_route(&target, CLIENT).unwrap();
+        db.fix_deposit_route("base", &key, BASE_USDC, &wanted)
+            .unwrap();
+        assert_eq!(release(STRANGER), Some(Route::Others), "no committing part");
+        assert_eq!(release(CLIENT), Some(Route::CctpBurn));
+        let intent = burn_intent(db, &key, 0, 41);
+        let part = db.create_cctp_part(&new_part(&key, 0, intent)).unwrap();
+        assert_eq!(release(STRANGER), Some(Route::CctpBurn), "committed: fixed");
+        assert!(db.abandon_cctp_part(part).unwrap());
+        assert_eq!(
+            release(STRANGER),
+            Some(Route::Others),
+            "abandoned: free again"
+        );
+    }
+
     pub fn seed(db: &Db) {
         seed_account(db);
     }
@@ -2273,11 +2323,23 @@ fn sqlite_f005_routes_and_verdicts() {
 }
 
 #[test]
+fn sqlite_f005_old_snapshot_and_release() {
+    let tmp = NamedTempFile::new().unwrap();
+    let db = Db::new(tmp.path().to_str().unwrap()).unwrap();
+    f005::seed(&db);
+    f005::assert_old_snapshot_is_accepted(&db);
+    f005::assert_release_follows_commitment(&db);
+}
+
+#[test]
 fn sqlite_f005_part_lifecycle() {
     let tmp = NamedTempFile::new().unwrap();
     let db = Db::new(tmp.path().to_str().unwrap()).unwrap();
     f005::seed(&db);
     f005::assert_part_lifecycle(&db);
+    f005::assert_release_follows_commitment(&db);
+    // Last: it leaves a committed deposit behind.
+    f005::assert_old_snapshot_is_accepted(&db);
 }
 
 #[test]
@@ -2449,4 +2511,132 @@ fn sqlite_f005_migration_v6_keeps_existing_rows() {
          VALUES ('base', '0xold:1', 0, '7', 'burning', 1, 1, 'a', 'b', 'c', 'd', 'e', 6, 7, 'u', 2000, '0')",
     )
     .unwrap();
+}
+
+// ------------------------------------------------ F-005: schema bootstrap
+
+fn ensure_schema(url: &str) -> Result<(), String> {
+    let mut client = postgres::Client::connect(url, postgres::NoTls).map_err(|e| e.to_string())?;
+    evmhot::sqlite_import::ensure_postgres_schema(&mut client).map_err(|e| format!("{e:#}"))
+}
+
+/// Several connections bootstrap the schema at once (a rolling deploy): all succeed.
+fn bootstrap_concurrently(url: &str, connections: usize) {
+    let handles: Vec<_> = (0..connections)
+        .map(|_| {
+            let url = url.to_string();
+            std::thread::spawn(move || ensure_schema(&url))
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap().expect("a concurrent bootstrap failed");
+    }
+}
+
+#[test]
+fn postgres_f005_bootstrap_twice_over_an_existing_v6_schema() {
+    if !docker_available() {
+        eprintln!("skipping postgres_f005_bootstrap_twice_over_an_existing_v6_schema: no Docker");
+        return;
+    }
+    let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let (_container, url) = start_postgres();
+    drop(connect_pg(&url, None, None));
+    let mut client = raw_pg_client(&url);
+    let before = column_snapshot(&mut client);
+    ensure_schema(&url).unwrap();
+    ensure_schema(&url).unwrap();
+    assert_eq!(column_snapshot(&mut client), before);
+    // The guards survive: one function and one trigger each, still enforcing.
+    let n: i64 = client
+        .query_one(
+            "SELECT COUNT(*) FROM pg_trigger WHERE tgname IN
+             ('cctp_parts_fixed', 'cctp_relay_intents_part_fixed')",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(n, 2);
+}
+
+#[test]
+fn postgres_f005_bootstrap_runs_concurrently() {
+    if !docker_available() {
+        eprintln!("skipping postgres_f005_bootstrap_runs_concurrently: no Docker");
+        return;
+    }
+    let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let (_container, url) = start_postgres();
+    // A fresh database, then a migrated one.
+    bootstrap_concurrently(&url, 8);
+    bootstrap_concurrently(&url, 8);
+    bootstrap_concurrently(&url, 8);
+    let db = connect_pg(&url, None, None);
+    f005::seed(&db);
+    f005::assert_relay_intents(&db);
+}
+
+/// A store at V5 (the schema without V6), with rows, gains the V6 tables on boot.
+#[test]
+fn postgres_f005_bootstrap_upgrades_a_v5_store() {
+    if !docker_available() {
+        eprintln!("skipping postgres_f005_bootstrap_upgrades_a_v5_store: no Docker");
+        return;
+    }
+    let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let (_container, url) = start_postgres();
+    let schema = evmhot::sqlite_import::POSTGRES_SCHEMA_SQL;
+    let v6 = schema
+        .find("-- F-005 (mirrors migrations/V6")
+        .expect("the V6 section");
+    let mut client = raw_pg_client(&url);
+    client.batch_execute(&schema[..v6]).unwrap();
+    client
+        .batch_execute(
+            "INSERT INTO accounts VALUES ('acct-a', 0, '0xaddr-a', 'https://hook.example/a');
+             INSERT INTO state VALUES ('next_index', '1');
+             INSERT INTO erc20_deposits (chain, tx_hash, log_index, account_id, amount, token_address,
+               token_symbol, status) VALUES ('base', '0xold', 1, 'acct-a', '7', '0xtok', 'USDC', 'detected');
+             INSERT INTO sweep_intents (chain, account_id, address, token_address, group_key, keys,
+               part_index, amount, target, state)
+             VALUES ('base', 'acct-a', '0xaddr-a', '0xtok', 'g', '[\"0xold:1\"]', 0, '7', '0xt', 'succeeded');",
+        )
+        .unwrap();
+    let tables = |client: &mut postgres::Client| -> i64 {
+        client
+            .query_one(
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public'
+                   AND table_name IN ('deposit_routes', 'sender_verdicts', 'cctp_parts', 'cctp_relay_intents')",
+                &[],
+            )
+            .unwrap()
+            .get(0)
+    };
+    assert_eq!(tables(&mut client), 0);
+
+    let db = connect_pg(&url, None, None);
+    assert_eq!(tables(&mut client), 4);
+    for table in ["accounts", "erc20_deposits", "sweep_intents"] {
+        let n: i64 = client
+            .query_one(&format!("SELECT COUNT(*) FROM {table}"), &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(n, 1, "{table} keeps its row");
+    }
+    for table in [
+        "deposit_routes",
+        "sender_verdicts",
+        "cctp_parts",
+        "cctp_relay_intents",
+    ] {
+        let n: i64 = client
+            .query_one(&format!("SELECT COUNT(*) FROM {table}"), &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(n, 0, "{table} starts empty");
+    }
+    // The old intent can carry a part, through the store.
+    let old_intent = db.sweep_intents_in_state("base", "succeeded").unwrap();
+    assert_eq!(old_intent.len(), 1);
+    drop(db);
 }

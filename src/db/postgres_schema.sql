@@ -212,39 +212,43 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_cctp_parts_nonce ON cctp_parts (chain, nonc
 CREATE INDEX IF NOT EXISTS idx_cctp_parts_state ON cctp_parts (chain, state);
 CREATE INDEX IF NOT EXISTS idx_cctp_parts_deposit ON cctp_parts (chain, deposit_key);
 
--- A part's identity and parameters are set once. The trigger is created only when
--- absent, so two tasks booting together do not race on DROP and CREATE.
-CREATE OR REPLACE FUNCTION cctp_parts_fixed() RETURNS trigger AS $$
+-- A part's identity and parameters are set once. The function and its trigger are
+-- created only when absent, so a normal boot writes nothing to the catalogs; the
+-- whole schema also runs under the migration advisory lock (ensure_postgres_schema),
+-- so two tasks booting together do not race.
+DO $do$
 BEGIN
-  IF NEW.chain IS DISTINCT FROM OLD.chain
-     OR NEW.deposit_key IS DISTINCT FROM OLD.deposit_key
-     OR NEW.part_index IS DISTINCT FROM OLD.part_index
-     OR NEW.amount IS DISTINCT FROM OLD.amount
-     OR NEW.burn_intent_id IS DISTINCT FROM OLD.burn_intent_id
-     OR NEW.dest_head IS DISTINCT FROM OLD.dest_head
-     OR NEW.token_messenger IS DISTINCT FROM OLD.token_messenger
-     OR NEW.message_transmitter IS DISTINCT FROM OLD.message_transmitter
-     OR NEW.destination IS DISTINCT FROM OLD.destination
-     OR NEW.destination_token IS DISTINCT FROM OLD.destination_token
-     OR NEW.mint_recipient IS DISTINCT FROM OLD.mint_recipient
-     OR NEW.source_domain IS DISTINCT FROM OLD.source_domain
-     OR NEW.destination_domain IS DISTINCT FROM OLD.destination_domain
-     OR NEW.attestation_url IS DISTINCT FROM OLD.attestation_url
-     OR NEW.min_finality_threshold IS DISTINCT FROM OLD.min_finality_threshold
-     OR NEW.max_fee IS DISTINCT FROM OLD.max_fee THEN
-    RAISE EXCEPTION 'cctp_parts: a part''s identity and parameters never change';
+  IF to_regproc('cctp_parts_fixed') IS NULL THEN
+    CREATE FUNCTION cctp_parts_fixed() RETURNS trigger AS $$
+    BEGIN
+      IF NEW.chain IS DISTINCT FROM OLD.chain
+         OR NEW.deposit_key IS DISTINCT FROM OLD.deposit_key
+         OR NEW.part_index IS DISTINCT FROM OLD.part_index
+         OR NEW.amount IS DISTINCT FROM OLD.amount
+         OR NEW.burn_intent_id IS DISTINCT FROM OLD.burn_intent_id
+         OR NEW.dest_head IS DISTINCT FROM OLD.dest_head
+         OR NEW.token_messenger IS DISTINCT FROM OLD.token_messenger
+         OR NEW.message_transmitter IS DISTINCT FROM OLD.message_transmitter
+         OR NEW.destination IS DISTINCT FROM OLD.destination
+         OR NEW.destination_token IS DISTINCT FROM OLD.destination_token
+         OR NEW.mint_recipient IS DISTINCT FROM OLD.mint_recipient
+         OR NEW.source_domain IS DISTINCT FROM OLD.source_domain
+         OR NEW.destination_domain IS DISTINCT FROM OLD.destination_domain
+         OR NEW.attestation_url IS DISTINCT FROM OLD.attestation_url
+         OR NEW.min_finality_threshold IS DISTINCT FROM OLD.min_finality_threshold
+         OR NEW.max_fee IS DISTINCT FROM OLD.max_fee THEN
+        RAISE EXCEPTION 'cctp_parts: a part''s identity and parameters never change';
+      END IF;
+      RETURN NEW;
+    END;
+    $$ LANGUAGE plpgsql;
   END IF;
-  RETURN NEW;
-END;
-$$ LANGUAGE plpgsql;
-DO $$
-BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'cctp_parts_fixed' AND NOT tgisinternal) THEN
     CREATE TRIGGER cctp_parts_fixed BEFORE UPDATE ON cctp_parts
       FOR EACH ROW EXECUTE FUNCTION cctp_parts_fixed();
   END IF;
 END
-$$;
+$do$;
 
 CREATE TABLE IF NOT EXISTS cctp_relay_intents (
   id BIGSERIAL PRIMARY KEY,
@@ -264,21 +268,23 @@ CREATE INDEX IF NOT EXISTS idx_cctp_relay_intents_part ON cctp_relay_intents (pa
 CREATE INDEX IF NOT EXISTS idx_cctp_relay_intents_state ON cctp_relay_intents (chain, state);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_cctp_relay_intents_open ON cctp_relay_intents (chain) WHERE state = 'pending';
 
-CREATE OR REPLACE FUNCTION cctp_relay_intents_part_fixed() RETURNS trigger AS $$
+DO $do$
 BEGIN
-  IF NEW.part_id IS DISTINCT FROM OLD.part_id
-     OR NEW.chain IS DISTINCT FROM OLD.chain
-     OR NEW.relayer IS DISTINCT FROM OLD.relayer THEN
-    RAISE EXCEPTION 'cctp_relay_intents: an intent never changes its part';
+  IF to_regproc('cctp_relay_intents_part_fixed') IS NULL THEN
+    CREATE FUNCTION cctp_relay_intents_part_fixed() RETURNS trigger AS $$
+    BEGIN
+      IF NEW.part_id IS DISTINCT FROM OLD.part_id
+         OR NEW.chain IS DISTINCT FROM OLD.chain
+         OR NEW.relayer IS DISTINCT FROM OLD.relayer THEN
+        RAISE EXCEPTION 'cctp_relay_intents: an intent never changes its part';
+      END IF;
+      RETURN NEW;
+    END;
+    $$ LANGUAGE plpgsql;
   END IF;
-  RETURN NEW;
-END;
-$$ LANGUAGE plpgsql;
-DO $$
-BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'cctp_relay_intents_part_fixed' AND NOT tgisinternal) THEN
     CREATE TRIGGER cctp_relay_intents_part_fixed BEFORE UPDATE ON cctp_relay_intents
       FOR EACH ROW EXECUTE FUNCTION cctp_relay_intents_part_fixed();
   END IF;
 END
-$$;
+$do$;

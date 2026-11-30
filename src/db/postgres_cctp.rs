@@ -378,6 +378,14 @@ impl PostgresBackend {
             .collect())
     }
 
+    pub fn cctp_deposit_committed(&self, chain: &str, deposit_key: &str) -> Result<bool> {
+        let mut guard = self.conn()?;
+        let mut tx = guard.client().transaction()?;
+        let committed = has_committing_part(&mut tx, chain, deposit_key)?;
+        tx.commit()?;
+        Ok(committed)
+    }
+
     pub fn create_cctp_relay_intent(&self, new: &NewRelayIntent) -> Result<i64> {
         let mut guard = self.conn()?;
         let row = guard.client().query_one(

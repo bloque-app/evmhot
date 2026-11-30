@@ -38,13 +38,18 @@ pub fn target_for_route(token_target: &SweepTarget, route: Route) -> &SweepTarge
 
 /// Where a held deposit goes when its token's hold is released (`REQ-SW-6`,
 /// `REQ-SW-19`): the route stored for it, or, while none is stored, the one its
-/// registration computes now. Returns the route that applies (`None` when the
-/// token's target is not `cctp_burn`) and the target.
+/// registration computes now. A stored `cctp_burn` route with no committing part
+/// (`committed` false: nothing burning, burned, attested or minted) yields to the
+/// registration's current route, as `plan_deposit_route` does (amendment A1a).
+/// Returns the route that applies (`None` when the token's target is not
+/// `cctp_burn`) and the target.
 pub fn release_target<'a>(
     token_target: &'a SweepTarget,
     registration_url: &str,
     stored: Option<&DepositRoute>,
+    committed: bool,
 ) -> (Option<Route>, &'a SweepTarget) {
+    let stored = stored.filter(|s| s.route != Route::CctpBurn || committed);
     let route = match stored {
         Some(stored) => Some(stored.route),
         None => wanted_route(token_target, registration_url).map(|r| r.route),
@@ -53,6 +58,25 @@ pub fn release_target<'a>(
         Some(route) => (Some(route), target_for_route(token_target, route)),
         None => (None, token_target),
     }
+}
+
+/// `release_target` for a stored deposit: reads its route and whether it is
+/// committed from the store.
+pub fn release_deposit_target<'a>(
+    db: &Db,
+    chain: &str,
+    deposit_key: &str,
+    token_target: &'a SweepTarget,
+    registration_url: &str,
+) -> Result<(Option<Route>, &'a SweepTarget)> {
+    let stored = db.get_deposit_route(chain, deposit_key)?;
+    let committed = db.cctp_deposit_committed(chain, deposit_key)?;
+    Ok(release_target(
+        token_target,
+        registration_url,
+        stored.as_ref(),
+        committed,
+    ))
 }
 
 /// A deposit's route when its first sweep is planned (or planned again): stored
@@ -133,12 +157,13 @@ fn changed_keys(stored: &str, current: &CctpBurnTarget) -> Vec<String> {
     else {
         return vec!["(unreadable stored snapshot)".to_string()];
     };
-    let mut keys: Vec<String> = now
+    // Only the keys the stored snapshot has: a later release may add (or drop) a
+    // key, and that must not refuse boot for deposits planned before it.
+    let mut keys: Vec<String> = then
         .iter()
-        .filter(|(k, v)| then.get(*k) != Some(*v))
+        .filter(|(k, v)| now.get(*k).is_some_and(|n| n != *v))
         .map(|(k, _)| k.clone())
         .collect();
-    keys.extend(then.keys().filter(|k| !now.contains_key(*k)).cloned());
     keys.sort();
     keys
 }
@@ -248,19 +273,28 @@ mod tests {
         let target = chain.target_for_token(BASE_USDC);
 
         // Nothing stored: each held deposit goes to its registration's route.
-        let (route, to) = release_target(&target, CLIENT, None);
+        let (route, to) = release_target(&target, CLIENT, None, false);
         assert_eq!(
             (route, to.kind),
             (Some(Route::CctpBurn), TargetKind::CctpBurn)
         );
-        let (route, to) = release_target(&target, STRANGER, None);
+        let (route, to) = release_target(&target, STRANGER, None, false);
         assert_eq!((route, to.kind), (Some(Route::Others), TargetKind::Hold));
 
         // A stored route wins over the registration, in either direction.
-        let (route, to) = release_target(&target, CLIENT, Some(&DepositRoute::others()));
+        let (route, to) = release_target(&target, CLIENT, Some(&DepositRoute::others()), false);
         assert_eq!((route, to.kind), (Some(Route::Others), TargetKind::Hold));
         let stored = DepositRoute::cctp_burn("{}");
-        let (route, to) = release_target(&target, STRANGER, Some(&stored));
+        let (route, to) = release_target(&target, STRANGER, Some(&stored), true);
+        assert_eq!(
+            (route, to.kind),
+            (Some(Route::CctpBurn), TargetKind::CctpBurn)
+        );
+        // With no committing part it yields to the registration's current route
+        // (amendment A1a).
+        let (route, to) = release_target(&target, STRANGER, Some(&stored), false);
+        assert_eq!((route, to.kind), (Some(Route::Others), TargetKind::Hold));
+        let (route, to) = release_target(&target, CLIENT, Some(&stored), false);
         assert_eq!(
             (route, to.kind),
             (Some(Route::CctpBurn), TargetKind::CctpBurn)
@@ -268,7 +302,7 @@ mod tests {
 
         // A token with no cctp_burn target is released to its own target.
         let plain = chain.target_for_token("0xdac17f958d2ee523a2206206994597c13d831ec7");
-        let (route, to) = release_target(&plain, CLIENT, None);
+        let (route, to) = release_target(&plain, CLIENT, None, false);
         assert_eq!((route, to), (None, &plain));
     }
 
@@ -282,7 +316,7 @@ mod tests {
         .unwrap();
         let chain = parse_chains_toml(&toml).unwrap().remove(0);
         let target = chain.target_for_token(BASE_USDC);
-        let (route, to) = release_target(&target, "https://nobody.example.invalid/x", None);
+        let (route, to) = release_target(&target, "https://nobody.example.invalid/x", None, false);
         assert_eq!(
             (route, to.kind),
             (Some(Route::Others), TargetKind::Transfer)
@@ -313,6 +347,20 @@ mod tests {
         let now = b.target_for_token(BASE_USDC).cctp.unwrap();
         assert_eq!(changed_keys(&stored, &now), ["clients"]);
         assert!(changed_keys(&stored, &a.target_for_token(BASE_USDC).cctp.unwrap()).is_empty());
+    }
+
+    #[test]
+    fn req_sw_19_a_snapshot_without_a_newer_key_is_not_a_change() {
+        let chain = load(&[]);
+        let now = chain.target_for_token(BASE_USDC).cctp.unwrap();
+        let mut stored = target_snapshot(&now);
+        stored.as_object_mut().unwrap().remove("max_fee");
+        stored.as_object_mut().unwrap().remove("others");
+        assert!(changed_keys(&stored.to_string(), &now).is_empty());
+        // A key the stored snapshot has is still compared; a key now gone is not.
+        stored["attestation_url"] = json!("https://elsewhere.example.invalid");
+        stored["retired_key"] = json!(1);
+        assert_eq!(changed_keys(&stored.to_string(), &now), ["attestation_url"]);
     }
 
     #[test]

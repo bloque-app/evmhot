@@ -407,6 +407,11 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    pub fn cctp_deposit_committed(&self, chain: &str, deposit_key: &str) -> Result<bool> {
+        let conn = self.read.get()?;
+        has_committing_part(&conn, chain, deposit_key)
+    }
+
     pub fn create_cctp_relay_intent(&self, new: &NewRelayIntent) -> Result<i64> {
         let new = new.clone();
         self.with_write(move |conn| {
