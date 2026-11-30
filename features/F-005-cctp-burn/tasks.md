@@ -62,9 +62,21 @@
   - [ ] Left: the 5,000-block watch of a relay intent after review (`REQ-SW-13`). Backoff and failure counts are
     in memory.
 - T-005-10 `deposit_swept` 1.1.0: the fields, the top-level `sweep_tx_hash`, the contract test and notify delivery.
-  - [ ] A `burned` deposit whose every part is minted moves to `swept`, in the same transaction as its
+  Done (`sweeper_swept.rs`): once per pass, after the mint lookup, each `burned` deposit whose every part not
+  abandoned is `minted` is swept. The store's guard (`settle_minted_cctp_deposit`) checks again in that
+  transaction: still `burned`, exactly the minted parts the body names, no other part but `abandoned` (a
+  `landed` one blocks it), no recorded sweep. The body's `sweeps[]` is the minted parts in part order, each the
+  mint (`sweep_target` the mint recipient) with `sweep_network` and `burn_tx_hash`; the top-level
+  `sweep_tx_hash` is the first part's burn. The payload carries no version field (1.0.0 had none; 1.1.0 is
+  read from the new fields). A transfer deposit's body is the 1.0.0 one, byte for byte. The transfer paths of
+  the store refuse a `burned` deposit. No code switch: `REQ-WH-12` gates enabling a target (T-005-12).
+  - [x] A `burned` deposit whose every part is minted moves to `swept`, in the same transaction as its
     `deposit_swept` outbox rows (registration and notify URL), its `sweeps[]` built from the minted parts (moved
     here from T-005-08).
+  - [x] PR #35 review: a deposit is settled only when its mints add up to its amount (`max_fee` 0 is the only
+    case built); that hold, a recorded sweep beside minted parts and a target no longer `cctp_burn` are logged
+    as errors at most hourly per deposit, and the deposit stays `burned`. The store's old swept and single
+    failed markers carry `status <> 'burned'` in their `UPDATE`, and error when that matched an existing row.
 - T-005-11 `cctp_unminted`, then a read-only fork test against the deployed contracts; settle the unverified points
   in `plan.md`.
   - [ ] `cctp_unminted` also covers a part whose nonce is used on the destination but whose mint never passes the

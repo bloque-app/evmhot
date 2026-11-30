@@ -16,7 +16,9 @@
 //! `REQ-SW-14` reservation (`remaining_owed`), `REQ-SW-3` never applies to a
 //! deposit with a part, and a deposit with nothing left to burn and its parts
 //! in flight is `burned`: out of the plan, never marked swept here, and no
-//! `deposit_swept` is sent for it (F-005 T-005-05).
+//! `deposit_swept` is sent for it here (F-005 T-005-05); once every part is
+//! minted, `sweeper_swept.rs` sweeps it with its `deposit_swept` 1.1.0
+//! (T-005-10).
 //!
 //! The sender check (`REQ-SW-17`, F-005 T-005-06) runs before a deposit's first
 //! burn: its sender's code is read at the latest block on two endpoints, one
@@ -26,10 +28,6 @@
 //! is `sweeper_mint.rs`, and a part found minted there is `minted`. The relay
 //! of an attested part whose nonce is unused (T-005-09) is `sweeper_relay.rs`,
 //! run by the destination network's sweeper.
-//!
-//! Left for later tasks:
-//! - T-005-10: `deposit_swept` 1.1.0, and moving a burned deposit whose every
-//!   part is minted to `swept`, in one transaction with its outbox rows.
 
 use super::{get_token_balance, Outcome, Sweeper, NATIVE_TOKEN};
 use crate::cctp::{
@@ -911,8 +909,8 @@ impl Sweeper {
 
     /// Amendment 0008 A2: a deposit with nothing left to burn whose parts are
     /// all in flight (burned or attested) or minted is `burned`. It leaves the
-    /// sweeper's plan for good: no automatic path plans it, sweeps it, or sends
-    /// `deposit_swept` for it; its mints settle it (T-005-07 to T-005-10). A
+    /// sweeper's plan for good: no transfer path plans it, sweeps it, or sends
+    /// `deposit_swept` for it; its mints settle it (`sweeper_swept.rs`). A
     /// deposit with a part `burning` (its intent is open) or `landed` (an
     /// operator's case, INV-5) is not burned. True when it was marked now.
     pub(super) async fn mark_burned_if_covered(&self, deposit: &Erc20Deposit) -> Result<bool> {

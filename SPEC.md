@@ -277,7 +277,7 @@ One process. For each configured network it runs a **monitor** and a **sweeper**
 
 ### 6.7 CCTP burns (amendment 0008)
 
-- `REQ-SW-16` **(not built)** A `cctp_burn` target names this network's `TokenMessengerV2`, the destination's
+- `REQ-SW-16` A `cctp_burn` target names this network's `TokenMessengerV2`, the destination's
   `MessageTransmitterV2`, the destination and its token, both CCTP domains, the mint recipient, the attestation API's
   URL, the minimum finality threshold (default 2000) and the maximum fee (default 0).
   - **At load:** the destination MUST be configured; the recipient and token MUST be non-zero; the network MUST have at
@@ -364,7 +364,7 @@ One process. For each configured network it runs a **monitor** and a **sweeper**
   coordinate of `REQ-SW-10`: `{sweep_tx_hash, sweep_block_number, sweep_block_hash, sweep_log_index, sweep_amount}`.
   It usually has one entry; it has several when the amount was split by a target's maximum (`REQ-SW-7`). The
   entries are ordered by part. The top-level `sweep_tx_hash` is the first part's sweep transaction on the deposit's
-  network: the first entry's for a `transfer`; **(not built, amendment 0008)** the first part's burn for `cctp_burn`
+  network: the first entry's for a `transfer`; (amendment 0008) the first part's burn for `cctp_burn`
   (`REQ-WH-12`). Several deposits settled by one sweep produce one `deposit_swept`
   each, all naming the same entry. `deposit_swept` is sent only once every sweep of the deposit has succeeded.
   (Revised by amendment 0003.)
@@ -395,13 +395,13 @@ One process. For each configured network it runs a **monitor** and a **sweeper**
   (JSON Schema, fixtures, changelog); a test checks the payload evmhot builds against it. Consumers ignore unknown
   fields; an additive change bumps the minor version. (Amendment 0005.) **(not built, amendment 0008)** A new field
   that changes how existing ones are read is enabled only once its consumers confirm it (`REQ-WH-12`).
-- `REQ-WH-12` **(not built)** A `cctp_burn` deposit's `deposit_swept` is sent once every part's mint has passed. Its
-  top-level fields describe the deposit on its own network, and its top-level `sweep_tx_hash` is the first burn. Each
-  `sweeps[]` entry adds `sweep_network` (the destination) and `burn_tx_hash` (that part's burn); its `sweep_*`
-  coordinate, `sweep_tx_hash` and `sweep_target` are the mint's. An entry without `sweep_network` is on the deposit's
-  own network. Contract 1.1.0. A `cctp_burn` target MUST NOT be enabled until every consumer of its clients'
-  `deposit_swept` (`REQ-SW-19`; their registration webhooks and the target's notify URL) has confirmed it reads
-  1.1.0. (Amendment 0008.)
+- `REQ-WH-12` **(built, F-005 T-005-10; enabling a target waits on the rollout gate, T-005-12)** A `cctp_burn`
+  deposit's `deposit_swept` is sent once every part's mint has passed. Its top-level fields describe the deposit on
+  its own network, and its top-level `sweep_tx_hash` is the first burn. Each `sweeps[]` entry adds `sweep_network`
+  (the destination) and `burn_tx_hash` (that part's burn); its `sweep_*` coordinate, `sweep_tx_hash` and
+  `sweep_target` are the mint's. An entry without `sweep_network` is on the deposit's own network. Contract 1.1.0.
+  A `cctp_burn` target MUST NOT be enabled until every consumer of its clients' `deposit_swept` (`REQ-SW-19`; their
+  registration webhooks and the target's notify URL) has confirmed it reads 1.1.0. (Amendment 0008.)
 
 ## 9. HTTP surface
 
@@ -476,7 +476,7 @@ more is owed (amendment 0004).
 - `INV-3` A derivation index belongs to at most one registration.
 - `INV-4` No key or mnemonic leaves the process (`REQ-KY-3`).
 - `INV-5` A deposit marked swept with a sweep transaction has a successful receipt for that
-  transaction (`REQ-SW-5`). **(not built)** A deposit swept by `cctp_burn` has, for each part, an accepted burn receipt
+  transaction (`REQ-SW-5`). A deposit swept by `cctp_burn` has, for each part, an accepted burn receipt
   and a passed mint receipt holding its `Transfer` (`REQ-SW-16`, `REQ-SW-18`).
 - `INV-6` No sweep sends a token to a target that does not admit it (`REQ-SW-8`).
 - `INV-7` No deposit is marked swept (by a receipt or by `REQ-SW-3`) or released by an operator while a sweep intent

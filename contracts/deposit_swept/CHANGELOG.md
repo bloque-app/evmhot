@@ -3,7 +3,7 @@
 evmhot owns this contract; consumers pin a version and the commit that published it. Additive changes (a new
 optional field) bump the minor version; any change a strict consumer would reject bumps the major version.
 
-## 1.1.0 — 2026-11-26 (not built)
+## 1.1.0 — 2026-11-26
 
 Additive, for `cctp_burn` targets (`SPEC.md` 0.2.8, amendment 0008). Each `sweeps[]` entry MAY carry:
 

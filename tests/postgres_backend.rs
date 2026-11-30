@@ -2463,6 +2463,201 @@ mod f005 {
         );
     }
 
+    /// REQ-SW-16, REQ-WH-7, REQ-WH-12 (T-005-10): a `burned` deposit moves to
+    /// `swept` with its `deposit_swept` rows in one transaction, only once every
+    /// part not abandoned is minted, and only once. No transfer path settles it.
+    pub fn assert_minted_deposit_settles_once(db: &Db) {
+        let key = usdc_deposit(db, "0xsettle", 0);
+        db.fix_deposit_route("base", &key, BASE_USDC, &DepositRoute::cctp_burn("{}"))
+            .unwrap();
+        let mut parts = Vec::new();
+        for (i, n) in [(0u64, 40u32), (1, 41)] {
+            let intent = burn_intent(db, &key, i, n);
+            let p = db.create_cctp_part(&new_part(&key, i, intent)).unwrap();
+            assert!(db.mark_cctp_part_burned(p, &burn()).unwrap());
+            parts.push(p);
+        }
+        // A part whose burn never happened does not count, and does not block.
+        let i2 = burn_intent(db, &key, 2, 42);
+        let abandoned = db.create_cctp_part(&new_part(&key, 2, i2)).unwrap();
+        assert!(db.abandon_cctp_part(abandoned).unwrap());
+        assert!(db.mark_erc20_deposit_burned("base", &key).unwrap());
+
+        let id = format!("base:{key}");
+        let entry = |event: &str, url: &str| evmhot::db::OutboxEntry {
+            id: id.clone(),
+            event: event.to_string(),
+            registration_id: "acct-a".to_string(),
+            webhook_url: url.to_string(),
+            payload: format!("{{\"id\":\"{id}\",\"event\":\"deposit_swept\"}}"),
+        };
+        let settlement = evmhot::db::Erc20Settlement {
+            key: key.clone(),
+            outbox: Some(entry("deposit_swept", "https://hook.example/a")),
+            notify: Some(entry("deposit_swept:notify", "https://notify.example/n")),
+        };
+        let status = || {
+            db.get_erc20_deposit_status("base", &key)
+                .unwrap()
+                .unwrap_or_default()
+        };
+        let rows = || {
+            ["deposit_swept", "deposit_swept:notify"]
+                .iter()
+                .filter(|e| db.get_webhook_delivery(&id, e).unwrap().is_some())
+                .count()
+        };
+
+        // Parts still in flight: nothing moves, nothing is queued.
+        assert_eq!(
+            db.settle_minted_cctp_deposit("base", &settlement, 2)
+                .unwrap(),
+            None
+        );
+        // No transfer path settles a burned deposit, or queues a body for it.
+        assert!(db
+            .complete_erc20_sweep("base", std::slice::from_ref(&settlement))
+            .is_err());
+        assert!(db.mark_erc20_deposit_swept("base", &key).is_err());
+        assert!(db
+            .settle_sweep_intent(
+                "base",
+                i2,
+                &[],
+                &evmhot::db::SweepRecord {
+                    sweep_tx_hash: "0xnot".to_string(),
+                    sweep_block_number: 1,
+                    sweep_block_hash: "0xnotblock".to_string(),
+                    sweep_log_index: 0,
+                    sweep_amount: "1".to_string(),
+                    sweep_target: None,
+                },
+                std::slice::from_ref(&settlement),
+            )
+            .is_err());
+        // Nor does the old single-deposit failed marker fail it.
+        assert!(db.mark_erc20_deposit_failed("base", &key).is_err());
+        assert_eq!((status(), rows()), ("burned".to_string(), 0));
+
+        // One part minted, the other attested: still nothing.
+        for (n, p) in parts.iter().enumerate() {
+            assert!(db
+                .record_cctp_attestation(*p, &attestation(&format!("0xsettle-{n}"), "0xm"))
+                .unwrap());
+        }
+        assert!(db.record_cctp_mint(parts[0], &mint()).unwrap());
+        assert_eq!(
+            db.settle_minted_cctp_deposit("base", &settlement, 1)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.settle_minted_cctp_deposit("base", &settlement, 2)
+                .unwrap(),
+            None
+        );
+        assert_eq!((status(), rows()), ("burned".to_string(), 0));
+
+        // Every part minted: the count must be the store's own.
+        assert!(db.record_cctp_mint(parts[1], &mint()).unwrap());
+        assert_eq!(
+            db.settle_minted_cctp_deposit("base", &settlement, 1)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.settle_minted_cctp_deposit("base", &settlement, 3)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.settle_minted_cctp_deposit("base", &settlement, 0)
+                .unwrap(),
+            None
+        );
+        assert_eq!(status(), "burned");
+        assert_eq!(
+            db.settle_minted_cctp_deposit("base", &settlement, 2)
+                .unwrap(),
+            Some(2)
+        );
+        assert_eq!((status(), rows()), ("swept".to_string(), 2));
+        let reg = db
+            .get_webhook_delivery(&id, "deposit_swept")
+            .unwrap()
+            .unwrap();
+        let note = db
+            .get_webhook_delivery(&id, "deposit_swept:notify")
+            .unwrap()
+            .unwrap();
+        assert_eq!(reg.webhook_url, "https://hook.example/a");
+        assert_eq!(note.webhook_url, "https://notify.example/n");
+        assert_eq!(reg.payload, note.payload);
+        // Once: a second call (another pass, a restart) writes nothing.
+        assert_eq!(
+            db.settle_minted_cctp_deposit("base", &settlement, 2)
+                .unwrap(),
+            None
+        );
+        assert_eq!((status(), rows()), ("swept".to_string(), 2));
+        // Swept, it is no longer committed.
+        assert!(!db
+            .committed_cctp_deposits(None, None)
+            .unwrap()
+            .iter()
+            .any(|d| d.deposit_key == key));
+
+        // The old markers still work on a deposit that is not burned.
+        let plain = usdc_deposit(db, "0xsettle-plain", 0);
+        db.mark_erc20_deposit_failed("base", &plain).unwrap();
+        assert_eq!(
+            db.get_erc20_deposit_status("base", &plain)
+                .unwrap()
+                .as_deref(),
+            Some("failed")
+        );
+        db.mark_erc20_deposit_swept("base", &plain).unwrap();
+        assert_eq!(
+            db.get_erc20_deposit_status("base", &plain)
+                .unwrap()
+                .as_deref(),
+            Some("swept")
+        );
+        // A missing deposit is no error, as before.
+        db.mark_erc20_deposit_failed("base", "0xnone:9").unwrap();
+
+        // A landed part keeps a deposit from `burned`, so from `swept`.
+        let key2 = usdc_deposit(db, "0xsettle-landed", 0);
+        db.fix_deposit_route("base", &key2, BASE_USDC, &DepositRoute::cctp_burn("{}"))
+            .unwrap();
+        let i0 = burn_intent(db, &key2, 0, 43);
+        let p0 = db.create_cctp_part(&new_part(&key2, 0, i0)).unwrap();
+        assert!(db.mark_cctp_part_burned(p0, &burn()).unwrap());
+        assert!(db
+            .record_cctp_attestation(p0, &attestation("0xsettle-landed", "0xm"))
+            .unwrap());
+        assert!(db.record_cctp_mint(p0, &mint()).unwrap());
+        let i1 = burn_intent(db, &key2, 1, 44);
+        let p1 = db.create_cctp_part(&new_part(&key2, 1, i1)).unwrap();
+        assert!(db.mark_cctp_part_landed(p1, &burn()).unwrap());
+        assert!(!db.mark_erc20_deposit_burned("base", &key2).unwrap());
+        let landed = evmhot::db::Erc20Settlement {
+            key: key2.clone(),
+            outbox: None,
+            notify: None,
+        };
+        assert_eq!(
+            db.settle_minted_cctp_deposit("base", &landed, 1).unwrap(),
+            None
+        );
+        assert_eq!(
+            db.get_erc20_deposit_status("base", &key2)
+                .unwrap()
+                .as_deref(),
+            Some("detected")
+        );
+    }
+
     pub fn seed(db: &Db) {
         seed_account(db);
     }
@@ -2528,6 +2723,15 @@ fn postgres_f005_store_matches_sqlite() {
     f005::assert_routes_and_verdicts(&db);
     f005::assert_relay_intents(&db);
     f005::assert_part_lifecycle(&db);
+    f005::assert_minted_deposit_settles_once(&db);
+}
+
+#[test]
+fn sqlite_f005_a_minted_deposit_settles_once() {
+    let tmp = NamedTempFile::new().unwrap();
+    let db = Db::new(tmp.path().to_str().unwrap()).unwrap();
+    f005::seed(&db);
+    f005::assert_minted_deposit_settles_once(&db);
 }
 
 /// What the schema itself enforces, over raw SQL: a part's parameters and a
