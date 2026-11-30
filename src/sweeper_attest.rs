@@ -37,6 +37,7 @@ use crate::attestation::{AttestationError, AttestedMessage, CompleteMessage, Mes
 use crate::attestation_client::{
     matches_burn, AttestationHub, FIRST_POLL_DELAY_SECS, POLL_INTERVAL_SECS, REATTEST_MARGIN_BLOCKS,
 };
+use crate::cctp_abi::MessageV2;
 use crate::db::{AttestationRecord, CctpPart, PartState};
 use alloy::primitives::{keccak256, B256};
 use anyhow::{anyhow, Result};
@@ -51,6 +52,48 @@ const MALFORMED_RETRY_SECS: u64 = 5 * 60;
 const REATTEST_RETRY_SECS: u64 = 10 * 60;
 /// Every this many failures of one part, the warning is repeated.
 const WARN_EVERY: u32 = 10;
+/// Requests to one API origin in one pass at most; the rest wait for the next
+/// pass, so a slow API cannot hold the network's sweeping for long.
+const MAX_REQUESTS_PER_ORIGIN_PER_PASS: u32 = 10;
+
+/// What one pass may still ask of each API origin. After a timeout or a
+/// transport error on an origin, the rest of the pass leaves it alone.
+#[derive(Default)]
+struct PassBudget {
+    used: HashMap<String, u32>,
+    stopped: HashSet<String>,
+}
+
+impl PassBudget {
+    fn allows(&self, origin: &str) -> bool {
+        !self.stopped.contains(origin)
+            && self.used.get(origin).copied().unwrap_or(0) < MAX_REQUESTS_PER_ORIGIN_PER_PASS
+    }
+
+    fn spend(&mut self, origin: &str) {
+        *self.used.entry(origin.to_string()).or_default() += 1;
+    }
+
+    fn stop(&mut self, origin: &str) {
+        self.stopped.insert(origin.to_string());
+    }
+
+    /// Stops the origin when the failure says it is slow or unreachable.
+    fn note(&mut self, origin: &str, e: &AttestationError) {
+        if matches!(e, AttestationError::Transport(_)) {
+            self.stop(origin);
+        }
+    }
+}
+
+/// An error for a warning: a `Status` is its code only, since its text holds
+/// the start of the body (which stays at debug).
+fn brief(e: &AttestationError) -> String {
+    match e {
+        AttestationError::Status(code, _) => format!("the API answered {code}"),
+        other => other.to_string(),
+    }
+}
 
 /// One part's schedule and failures, in memory.
 #[derive(Default)]
@@ -106,10 +149,14 @@ impl Sweeper {
             .unwrap()
             .retain(|id, _| live.contains(id));
         let mut heads: HashMap<String, Option<u64>> = HashMap::new();
+        let mut budget = PassBudget::default();
         for part in &parts {
             let result = match part.state {
-                PartState::Burned => self.poll_burned(&hub, part).await,
-                PartState::Attested => self.renew_attested(&hub, part, &mut heads).await,
+                PartState::Burned => self.poll_burned(&hub, part, &mut budget).await,
+                PartState::Attested => {
+                    self.renew_attested(&hub, part, &mut heads, &mut budget)
+                        .await
+                }
                 _ => Ok(()),
             };
             if let Err(e) = result {
@@ -133,6 +180,7 @@ impl Sweeper {
         part: &CctpPart,
         what: &'static str,
         why: &dyn std::fmt::Display,
+        full: &dyn std::fmt::Display,
         retry: u64,
     ) {
         let now = self.now_secs();
@@ -150,9 +198,10 @@ impl Sweeper {
                 "[{}] {what} for part {} of deposit {}: {why}; asking again in {retry}s",
                 self.chain.name, part.part_index, part.deposit_key
             );
+            debug!("[{}] {what}, in full: {full}", self.chain.name);
         } else {
             debug!(
-                "[{}] {what} for part {} of deposit {}: {why}",
+                "[{}] {what} for part {} of deposit {}: {full}",
                 self.chain.name, part.part_index, part.deposit_key
             );
         }
@@ -167,7 +216,12 @@ impl Sweeper {
         );
     }
 
-    async fn poll_burned(&self, hub: &AttestationHub, part: &CctpPart) -> Result<()> {
+    async fn poll_burned(
+        &self,
+        hub: &AttestationHub,
+        part: &CctpPart,
+        budget: &mut PassBudget,
+    ) -> Result<()> {
         let burn = part
             .burn
             .as_ref()
@@ -179,10 +233,19 @@ impl Sweeper {
         if now < due || hub.paused_until(url).is_some() {
             return Ok(());
         }
+        let origin = hub.origin(url);
+        if !budget.allows(&origin) {
+            return Ok(()); // left for the next pass
+        }
         let tx = B256::from_str(&burn.tx_hash)?;
         let burn_message = alloy::primitives::hex::decode(&burn.message)?;
         self.with_poll(part.id, |p| p.next_at = now + POLL_INTERVAL_SECS);
-        match hub.messages(url, part.params.source_domain, tx).await {
+        budget.spend(&origin);
+        let answer = hub.messages(url, part.params.source_domain, tx).await;
+        if let Err(e) = &answer {
+            budget.note(&origin, e);
+        }
+        match answer {
             Ok(MessagesAnswer::Pending) => {
                 debug!(
                     "[{}] burn {} is not attested yet",
@@ -209,6 +272,7 @@ impl Sweeper {
                             part,
                             "no usable attestation",
                             &why,
+                            &why,
                             MALFORMED_RETRY_SECS,
                         );
                         Ok(())
@@ -224,12 +288,19 @@ impl Sweeper {
                     part,
                     "malformed attestation answer",
                     &why,
+                    &why,
                     MALFORMED_RETRY_SECS,
                 );
                 Ok(())
             }
             Err(e) => {
-                self.note_failure(part, "attestation request failed", &e, POLL_INTERVAL_SECS);
+                self.note_failure(
+                    part,
+                    "attestation request failed",
+                    &brief(&e),
+                    &e,
+                    POLL_INTERVAL_SECS,
+                );
                 Ok(())
             }
         }
@@ -250,7 +321,15 @@ impl Sweeper {
             .db
             .blocking(move |db| db.record_cctp_attestation(id, &r))
             .await?;
-        self.attest_polls.lock().unwrap().remove(&part.id);
+        // The schedule starts again, but the last ask for a re-attestation is
+        // kept: a message still near its expiry must not be asked for twice
+        // in a row.
+        self.with_poll(part.id, |p| {
+            *p = PartPoll {
+                reattest_asked_at: p.reattest_asked_at,
+                ..PartPoll::default()
+            }
+        });
         if recorded {
             info!(
                 "[{}] part {} of deposit {} is {} (nonce {}, expirationBlock {})",
@@ -276,6 +355,7 @@ impl Sweeper {
         hub: &AttestationHub,
         part: &CctpPart,
         heads: &mut HashMap<String, Option<u64>>,
+        budget: &mut PassBudget,
     ) -> Result<()> {
         let Some(att) = part.attestation.as_ref() else {
             return Ok(());
@@ -307,6 +387,7 @@ impl Sweeper {
         if hub.paused_until(url).is_some() {
             return Ok(());
         }
+        let origin = hub.origin(url);
         let nonce = B256::from_str(&att.nonce)?;
         let (asked_at, awaiting, next_at) = self.with_poll(part.id, |p| {
             (p.reattest_asked_at, p.awaiting_reattest, p.next_at)
@@ -314,22 +395,31 @@ impl Sweeper {
 
         if awaiting && now < asked_at.unwrap_or(0) + REATTEST_RETRY_SECS {
             // The request was accepted: look for the new message once a minute.
-            if now < next_at {
+            if now < next_at || !budget.allows(&origin) {
                 return Ok(());
             }
             self.with_poll(part.id, |p| p.next_at = now + POLL_INTERVAL_SECS);
-            return self.look_for_renewal(hub, part, nonce).await;
+            budget.spend(&origin);
+            return self.look_for_renewal(hub, part, nonce, budget).await;
         }
         if asked_at.is_some_and(|t| now < t + REATTEST_RETRY_SECS) {
             return Ok(());
         }
 
         // Ask (again) for a re-attestation.
+        if !budget.allows(&origin) {
+            return Ok(());
+        }
+        budget.spend(&origin);
         self.with_poll(part.id, |p| {
             p.reattest_asked_at = Some(now);
             p.awaiting_reattest = false;
         });
-        match hub.reattest(url, nonce).await {
+        let asked = hub.reattest(url, nonce).await;
+        if let Err(e) = &asked {
+            budget.note(&origin, e);
+        }
+        match asked {
             Ok(r) if r.is_for(nonce) => {
                 info!(
                     "[{}] re-attestation requested for part {} of deposit {} (expirationBlock {}, destination head {head})",
@@ -349,10 +439,17 @@ impl Sweeper {
                 // Not a refusal: ask again when the gate opens.
                 self.with_poll(part.id, |p| p.reattest_asked_at = None);
             }
-            Err(e) => warn!(
-                "[{}] re-attestation of part {} of deposit {} refused or failed ({e}); the part keeps its attestation (expirationBlock {}), asking again in {REATTEST_RETRY_SECS}s",
-                self.chain.name, part.part_index, part.deposit_key, att.expiration_block
-            ),
+            Err(e) => {
+                warn!(
+                    "[{}] re-attestation of part {} of deposit {} refused or failed ({}); the part keeps its attestation (expirationBlock {}), asking again in {REATTEST_RETRY_SECS}s",
+                    self.chain.name,
+                    part.part_index,
+                    part.deposit_key,
+                    brief(&e),
+                    att.expiration_block
+                );
+                debug!("[{}] re-attestation answer in full: {e}", self.chain.name);
+            }
         }
         Ok(())
     }
@@ -364,6 +461,7 @@ impl Sweeper {
         hub: &AttestationHub,
         part: &CctpPart,
         nonce: B256,
+        budget: &mut PassBudget,
     ) -> Result<()> {
         let (burn, att) = match (&part.burn, &part.attestation) {
             (Some(b), Some(a)) => (b, a),
@@ -372,15 +470,27 @@ impl Sweeper {
         let tx = B256::from_str(&burn.tx_hash)?;
         let burn_message = alloy::primitives::hex::decode(&burn.message)?;
         let url = &part.params.attestation_url;
-        match hub.messages(url, part.params.source_domain, tx).await {
+        let answer = hub.messages(url, part.params.source_domain, tx).await;
+        if let Err(e) = &answer {
+            budget.note(&hub.origin(url), e);
+        }
+        match answer {
             Ok(MessagesAnswer::Messages(list)) => {
                 match select_message(&list, &burn_message, Some(nonce)) {
                     Selected::Found(c) => {
                         let new = (c.message.to_string(), c.attestation.to_string());
-                        if new != (att.message.clone(), att.attestation.clone())
-                            || c.expiration_block.unwrap_or_default() != att.expiration_block
-                        {
+                        let changed = new != (att.message.clone(), att.attestation.clone())
+                            || c.expiration_block.unwrap_or_default() != att.expiration_block;
+                        if changed && !goes_backwards(att, c) {
                             self.record(part, c, true).await?;
+                        } else if changed {
+                            warn!(
+                                "[{}] part {}: a stale message for the nonce (expirationBlock {:?} against {}) is ignored",
+                                self.chain.name,
+                                part.part_index,
+                                c.expiration_block,
+                                att.expiration_block
+                            );
                         } else {
                             debug!(
                                 "[{}] part {}: the re-attested message is not there yet",
@@ -406,6 +516,18 @@ impl Sweeper {
         }
         Ok(())
     }
+}
+
+/// Whether a message would be a step back from the stored one: it expires
+/// sooner (0 never expires, the furthest), or was executed at a lower finality.
+fn goes_backwards(stored: &AttestationRecord, new: &CompleteMessage) -> bool {
+    let reach = |e: u64| if e == 0 { u64::MAX } else { e };
+    let finality = alloy::primitives::hex::decode(&stored.message)
+        .ok()
+        .and_then(|m| MessageV2::decode(&m).ok())
+        .map(|m| m.finality_threshold_executed);
+    reach(new.expiration_block.unwrap_or_default()) < reach(stored.expiration_block)
+        || finality.is_none_or(|f| new.finality_threshold_executed < f)
 }
 
 /// What an answer holds for one burn.

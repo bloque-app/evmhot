@@ -1855,32 +1855,66 @@ use crate::fake_cctp::{IrisMode, IrisStub};
 /// An API in front of the stub that can spoil its answers.
 struct Spoiler {
     inner: Arc<IrisStub>,
-    /// 0 passes the answers through, 1 makes them malformed, 2 changes the
-    /// burned amount inside a complete message.
+    /// 0 passes the answers through; 1 makes them malformed; 2 changes the
+    /// burned amount inside a complete message; 3 sets the message's
+    /// `expirationBlock` to `expiry`; 4 lowers its finality executed to 1000;
+    /// 5 answers with the frozen answer (a stale read); 6 a transport error.
     spoil: std::sync::atomic::AtomicU8,
+    expiry: std::sync::atomic::AtomicU64,
+    frozen: Mutex<Option<MessagesAnswer>>,
+}
+
+impl Spoiler {
+    fn set(&self, mode: u8) {
+        self.spoil.store(mode, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Keeps the answer of now, for mode 5.
+    async fn freeze(&self, tx: B256) {
+        let a = self.inner.messages(6, tx).await.unwrap();
+        *self.frozen.lock().unwrap() = Some(a);
+    }
+}
+
+fn rewrite(
+    a: MessagesAnswer,
+    f: impl Fn(&mut MessageV2, &mut BurnMessageV2, &mut crate::attestation::CompleteMessage),
+) -> MessagesAnswer {
+    match a {
+        MessagesAnswer::Messages(mut list) => {
+            for m in &mut list {
+                if let Some(c) = &mut m.complete {
+                    let mut msg = MessageV2::decode(&c.message).unwrap();
+                    let mut body = BurnMessageV2::decode(&msg.body).unwrap();
+                    f(&mut msg, &mut body, c);
+                    msg.body = alloy::primitives::Bytes::from(body.encode());
+                    c.message = alloy::primitives::Bytes::from(msg.encode());
+                }
+            }
+            MessagesAnswer::Messages(list)
+        }
+        other => other,
+    }
 }
 
 #[async_trait::async_trait]
 impl AttestationApi for Spoiler {
     async fn messages(&self, d: u32, tx: B256) -> Result<MessagesAnswer, AttestationError> {
         let a = self.inner.messages(d, tx).await?;
+        let expiry = self.expiry.load(std::sync::atomic::Ordering::SeqCst);
         match self.spoil.load(std::sync::atomic::Ordering::SeqCst) {
             1 => Err(AttestationError::Malformed("spoiled".into())),
-            2 => Ok(match a {
-                MessagesAnswer::Messages(mut list) => {
-                    for m in &mut list {
-                        if let Some(c) = &mut m.complete {
-                            let mut msg = MessageV2::decode(&c.message).unwrap();
-                            let mut body = BurnMessageV2::decode(&msg.body).unwrap();
-                            body.amount += U256::from(1u8);
-                            msg.body = alloy::primitives::Bytes::from(body.encode());
-                            c.message = alloy::primitives::Bytes::from(msg.encode());
-                        }
-                    }
-                    MessagesAnswer::Messages(list)
-                }
-                other => other,
-            }),
+            2 => Ok(rewrite(a, |_, b, _| b.amount += U256::from(1u8))),
+            3 => Ok(rewrite(a, |_, b, c| {
+                b.expiration_block = U256::from(expiry);
+                c.expiration_block = Some(expiry);
+            })),
+            4 => Ok(rewrite(a, |m, _, c| {
+                m.finality_threshold_executed = 1000;
+                c.finality_threshold_executed = 1000;
+            })),
+            5 => Ok(self.frozen.lock().unwrap().clone().expect("frozen")),
+            6 => Err(AttestationError::Transport("timed out".into())),
             _ => Ok(a),
         }
     }
@@ -1906,6 +1940,8 @@ impl World {
         let spoiler = Arc::new(Spoiler {
             inner: iris.clone(),
             spoil: std::sync::atomic::AtomicU8::new(0),
+            expiry: std::sync::atomic::AtomicU64::new(0),
+            frozen: Mutex::new(None),
         });
         let clock = ManualClock::new(T0);
         let hub = AttestationHub::with_api(spoiler.clone(), clock.clone());
@@ -2125,9 +2161,7 @@ async fn req_sw_18_a_malformed_or_foreign_answer_is_never_recorded() {
     let key = w.burn_parts(&a.sweeper, "user_1", 5 * USDC, 1).await;
     a.clock.advance(600);
     for spoil in [1u8, 2] {
-        a.spoiler
-            .spoil
-            .store(spoil, std::sync::atomic::Ordering::SeqCst);
+        a.spoiler.set(spoil);
         w.pass(&a.sweeper).await;
         let p = &w.parts(&key)[0];
         assert_eq!(p.state, PartState::Burned);
@@ -2139,9 +2173,7 @@ async fn req_sw_18_a_malformed_or_foreign_answer_is_never_recorded() {
     assert!(text.contains("malformed attestation answer"), "{text}");
     assert!(text.contains("no usable attestation"), "{text}");
     // The API recovers: the part is attested.
-    a.spoiler
-        .spoil
-        .store(0, std::sync::atomic::Ordering::SeqCst);
+    a.spoiler.set(0);
     w.pass(&a.sweeper).await;
     assert_eq!(w.parts(&key)[0].state, PartState::Attested);
 }
@@ -2300,4 +2332,156 @@ async fn req_sw_18_a_plain_token_makes_no_attestation_request() {
     }
     assert!(iris.requests().is_empty());
     assert_eq!(sweeper.parts_reads(), 0, "no part is even read");
+}
+
+/// A slow or unreachable API: after the first transport error on an origin the
+/// rest of the pass leaves it alone, so N due parts cost one timeout.
+#[tokio::test]
+async fn req_sw_18_a_transport_error_stops_the_origin_for_the_rest_of_the_pass() {
+    let w = World::new().await;
+    let a = w.attesting();
+    let key = w.burn_parts(&a.sweeper, "user_1", 25 * USDC, 3).await;
+    a.spoiler.set(6);
+    a.clock.advance(600);
+    w.pass(&a.sweeper).await;
+    assert_eq!(gets(&a.iris), 1, "one request, not one per part");
+    // The next pass: the part tried waits its minute, the next one is tried.
+    w.pass(&a.sweeper).await;
+    assert_eq!(gets(&a.iris), 2);
+    a.spoiler.set(0);
+    w.pass(&a.sweeper).await;
+    let states: Vec<PartState> = w.parts(&key).iter().map(|p| p.state).collect();
+    assert_eq!(
+        states,
+        vec![PartState::Burned, PartState::Burned, PartState::Attested]
+    );
+}
+
+/// At most 10 requests per origin per pass; the rest wait for the next pass.
+#[tokio::test]
+async fn req_sw_18_a_pass_asks_an_origin_at_most_ten_times() {
+    let w = World::new().await;
+    let a = w.attesting();
+    a.iris.set_mode(IrisMode::NotFound);
+    let key = w.burn_parts(&a.sweeper, "user_1", 120 * USDC, 12).await;
+    a.clock.advance(600);
+    w.pass(&a.sweeper).await;
+    assert_eq!(gets(&a.iris), 10);
+    w.pass(&a.sweeper).await;
+    assert_eq!(
+        gets(&a.iris),
+        12,
+        "the two left over, the others not yet due"
+    );
+    assert!(w.parts(&key).iter().all(|p| p.state == PartState::Burned));
+}
+
+/// A re-attested message that expires sooner, or was executed at a lower
+/// finality, or is the stale one from before the request, is ignored.
+#[tokio::test]
+async fn req_sw_18_a_re_attestation_never_goes_backwards() {
+    let w = World::new().await;
+    let a = w.attesting();
+    let log = LogBuf::default();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let (key, expiry) = attested_with_expiry(&w, &a).await;
+    let old = w.parts(&key)[0].attestation.clone().unwrap();
+    let tx = burn_tx_of(&w.parts(&key)[0]);
+    let head = w.dst.lock().unwrap().head();
+    w.dst.lock().unwrap().advance(expiry - head);
+    a.spoiler.freeze(tx).await; // the answer of before the request
+    let sent = |a: &Attesting| gets(&a.iris);
+
+    w.pass(&a.sweeper).await; // the request
+    assert_eq!(posts(&a.iris), 1);
+
+    // The stale read: the same message again.
+    a.spoiler.set(5);
+    a.clock.advance(60);
+    let before = sent(&a);
+    w.pass(&a.sweeper).await;
+    assert_eq!(sent(&a), before + 1);
+    assert_eq!(w.parts(&key)[0].attestation.as_ref().unwrap(), &old);
+
+    // A message that expires sooner than the stored one.
+    a.spoiler
+        .expiry
+        .store(expiry - 1, std::sync::atomic::Ordering::SeqCst);
+    a.spoiler.set(3);
+    a.clock.advance(60);
+    w.pass(&a.sweeper).await;
+    assert_eq!(w.parts(&key)[0].attestation.as_ref().unwrap(), &old);
+    assert!(log.text().contains("a stale message"), "{}", log.text());
+
+    // A message executed at a lower finality.
+    a.spoiler.set(4);
+    a.clock.advance(60);
+    w.pass(&a.sweeper).await;
+    assert_eq!(w.parts(&key)[0].attestation.as_ref().unwrap(), &old);
+    assert_eq!(w.parts(&key)[0].reattestations, 0);
+
+    // The real one is recorded.
+    a.spoiler.set(0);
+    a.clock.advance(60);
+    w.pass(&a.sweeper).await;
+    let part = &w.parts(&key)[0];
+    assert_eq!(part.reattestations, 1);
+    assert!(part.attestation.as_ref().unwrap().expiration_block > expiry);
+}
+
+/// A recorded message still near its expiry is not asked for again at once:
+/// the ask of before is kept, and the next comes 10 minutes after it.
+#[tokio::test]
+async fn req_sw_18_a_renewal_still_near_expiry_waits_ten_minutes_for_the_next_ask() {
+    let w = World::new().await;
+    let a = w.attesting();
+    let (key, expiry) = attested_with_expiry(&w, &a).await;
+    // Renewals that stay within the margin.
+    a.iris.set_expiry_blocks(50);
+    let head = w.dst.lock().unwrap().head();
+    w.dst.lock().unwrap().advance(expiry - head);
+    w.pass(&a.sweeper).await; // asked at t
+    assert_eq!(posts(&a.iris), 1);
+    a.clock.advance(60);
+    w.pass(&a.sweeper).await; // recorded
+    assert_eq!(w.parts(&key)[0].reattestations, 1);
+    // The new expiry is within 100 blocks of the head, yet no second ask
+    // before 10 minutes have passed since the first.
+    for _ in 0..8 {
+        a.clock.advance(60);
+        w.pass(&a.sweeper).await;
+    }
+    assert_eq!(posts(&a.iris), 1);
+    a.clock.advance(60); // 10 minutes after the ask
+    w.pass(&a.sweeper).await;
+    assert_eq!(posts(&a.iris), 2);
+}
+
+/// Two networks' sweepers on one hub: a 429 seen by one pauses the other.
+#[tokio::test]
+async fn req_sw_18_a_429_seen_by_one_network_pauses_the_other() {
+    let w1 = World::new().await;
+    let w2 = World::new().await;
+    let iris = IrisStub::new(w1.src.clone(), w1.dst.clone());
+    let clock = ManualClock::new(T0);
+    let hub = AttestationHub::with_api(iris.clone(), clock.clone());
+    let s1 = w1.burner().with_attestation(hub.clone());
+    let s2 = w2.burner().with_attestation(hub.clone());
+    w1.burn_parts(&s1, "user_1", 5 * USDC, 1).await;
+    w2.burn_parts(&s2, "user_1", 5 * USDC, 1).await;
+    iris.set_mode(IrisMode::RateLimited);
+    clock.advance(600);
+    w1.pass(&s1).await;
+    assert_eq!(gets(&iris), 1);
+    w2.pass(&s2).await;
+    assert_eq!(gets(&iris), 1, "the other network's request is paused too");
+    clock.advance(300);
+    iris.set_mode(IrisMode::NotFound);
+    w2.pass(&s2).await;
+    assert_eq!(gets(&iris), 2);
 }

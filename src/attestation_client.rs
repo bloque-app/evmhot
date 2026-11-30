@@ -39,6 +39,8 @@ pub const RATE_LIMIT_PAUSE_SECS: u64 = 5 * 60;
 /// A re-attestation is asked for when the message expires within this many
 /// destination blocks (`REQ-SW-18`), or has expired.
 pub const REATTEST_MARGIN_BLOCKS: u64 = 100;
+/// The largest answer body read; a bigger one is a transport error.
+pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 
 /// Unix seconds.
 pub trait Clock: Send + Sync {
@@ -105,10 +107,27 @@ impl IrisClient {
     ) -> Result<(u16, String), AttestationError> {
         let resp = sent.map_err(|e| AttestationError::Transport(e.without_url().to_string()))?;
         let status = resp.status().as_u16();
-        let body = resp
-            .text()
+        let too_large =
+            || AttestationError::Transport(format!("answer larger than {MAX_BODY_BYTES} bytes"));
+        if resp
+            .content_length()
+            .is_some_and(|n| n > MAX_BODY_BYTES as u64)
+        {
+            return Err(too_large());
+        }
+        let mut raw: Vec<u8> = Vec::new();
+        let mut resp = resp;
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| AttestationError::Transport(e.without_url().to_string()))?;
+            .map_err(|e| AttestationError::Transport(e.without_url().to_string()))?
+        {
+            if raw.len() + chunk.len() > MAX_BODY_BYTES {
+                return Err(too_large());
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        let body = String::from_utf8_lossy(&raw).into_owned();
         debug!("attestation API {what}: {status}, {} bytes", body.len());
         Ok((status, body))
     }
@@ -172,7 +191,22 @@ fn origin_of(url: &str) -> String {
     }
 }
 
+/// The key of a client: the base URL, normalized (scheme and host lowercased,
+/// no query, fragment or trailing slash), so two path prefixes on one host
+/// are two clients.
+fn base_of(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(u) => format!("{}{}", origin_of(url), u.path().trim_end_matches('/')),
+        Err(_) => url.trim_end_matches('/').to_string(),
+    }
+}
+
 impl AttestationHub {
+    /// The key of the 429 gate and of a pass's request budget: the origin.
+    pub fn origin(&self, url: &str) -> String {
+        origin_of(url)
+    }
+
     /// The real client, on the system clock.
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -186,9 +220,15 @@ impl AttestationHub {
     /// One API answering for every URL, on a given clock. For tests.
     #[cfg(test)]
     pub fn with_api(api: Arc<dyn AttestationApi>, clock: Arc<dyn Clock>) -> Arc<Self> {
+        Self::with_factory(Box::new(move |_| Ok(api.clone())), clock)
+    }
+
+    /// A client made by `make` for each base URL. For tests.
+    #[cfg(test)]
+    pub fn with_factory(make: Box<ApiFactory>, clock: Arc<dyn Clock>) -> Arc<Self> {
         Arc::new(Self {
             clock,
-            make: Box::new(move |_| Ok(api.clone())),
+            make,
             apis: Mutex::new(HashMap::new()),
             paused_until: Mutex::new(HashMap::new()),
         })
@@ -205,13 +245,13 @@ impl AttestationHub {
     }
 
     fn api_for(&self, url: &str) -> Result<Arc<dyn AttestationApi>, AttestationError> {
-        let origin = origin_of(url);
+        let base = base_of(url);
         let mut apis = self.apis.lock().unwrap();
-        if let Some(a) = apis.get(&origin) {
+        if let Some(a) = apis.get(&base) {
             return Ok(a.clone());
         }
-        let a = (self.make)(url)?;
-        apis.insert(origin, a.clone());
+        let a = (self.make)(&base)?;
+        apis.insert(base, a.clone());
         Ok(a)
     }
 
@@ -555,6 +595,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_oversize_answer_is_a_transport_error() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let client = IrisClient::new(&server.uri()).unwrap();
+        Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("x".repeat(MAX_BODY_BYTES + 1)),
+            )
+            .mount(&server)
+            .await;
+        assert!(matches!(
+            client.messages(6, TX).await,
+            Err(AttestationError::Transport(why)) if why.contains("larger")
+        ));
+        // At the cap it is read (and is then malformed, not transport).
+        server.reset().await;
+        Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("x".repeat(MAX_BODY_BYTES)))
+            .mount(&server)
+            .await;
+        assert!(matches!(
+            client.messages(6, TX).await,
+            Err(AttestationError::Malformed(_))
+        ));
+    }
+
+    /// Two path prefixes on one host are two clients, behind one 429 gate.
+    #[tokio::test]
+    async fn the_client_is_keyed_by_the_base_url_and_the_gate_by_the_origin() {
+        let made = Arc::new(Mutex::new(Vec::<String>::new()));
+        let m = made.clone();
+        let clock = ManualClock::new(1_000);
+        let hub = AttestationHub::with_factory(
+            Box::new(move |base| {
+                m.lock().unwrap().push(base.to_string());
+                Ok(Scripted::new(Err(AttestationError::RateLimited)) as Arc<dyn AttestationApi>)
+            }),
+            clock.clone(),
+        );
+        let (a, b) = (
+            "https://Host.example.invalid/one/",
+            "https://host.example.invalid/two",
+        );
+        assert!(hub.messages(a, 6, TX).await.is_err());
+        // The same host's other path is gated, though its client is not made.
+        assert!(hub.paused_until(b).is_some());
+        assert!(hub.messages(b, 6, TX).await.is_err());
+        assert_eq!(
+            *made.lock().unwrap(),
+            vec!["https://host.example.invalid/one".to_string()]
+        );
+        clock.advance(RATE_LIMIT_PAUSE_SECS);
+        assert!(hub.messages(b, 6, TX).await.is_err());
+        assert_eq!(
+            made.lock().unwrap().len(),
+            2,
+            "another path, another client"
+        );
+    }
+
+    #[tokio::test]
     async fn a_connection_that_fails_is_a_transport_error() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -590,6 +691,14 @@ mod tests {
             tweak(&|m, _| m.destination_caller = B256::repeat_byte(1)),
             tweak(&|_, b| b.fee_executed = U256::from(11u8)),
             tweak(&|_, b| b.hook_data = Bytes::from(vec![1u8])),
+            tweak(&|m, _| m.version = 2),
+            tweak(&|m, _| m.source_domain = 5),
+            tweak(&|m, _| m.sender = B256::repeat_byte(0xee)),
+            tweak(&|m, _| m.recipient = B256::repeat_byte(0xee)),
+            tweak(&|m, _| m.min_finality_threshold = 1000),
+            tweak(&|_, b| b.version = 2),
+            tweak(&|_, b| b.message_sender = B256::repeat_byte(0xee)),
+            tweak(&|_, b| b.burn_token = B256::repeat_byte(0xee)),
         ];
         for bad in cases {
             assert!(matches_burn(&sent, &bad).is_err());
