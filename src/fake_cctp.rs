@@ -211,6 +211,13 @@ pub struct CctpChain {
     pub receive_reverts_all: bool,
     /// `receiveMessage` reverts for these nonces only.
     pub receive_reverts_nonces: HashSet<B256>,
+    /// `receiveMessage` calls of a nonce answered with a JSON-RPC error
+    /// instead of running, per method (`eth_call`, `eth_estimateGas`): a node
+    /// that says "out of gas" or "gas required exceeds allowance".
+    pub receive_call_errors: HashMap<(String, B256), (i64, String)>,
+    /// The base fee and the priority fee `eth_feeHistory` reports (1 gwei each).
+    pub base_fee: u128,
+    pub priority_fee: u128,
     /// `send_raw` mines a block with the transaction at once.
     pub auto_mine: bool,
     /// `approve` succeeds (with its `Approval` log) but leaves the allowance
@@ -272,6 +279,9 @@ impl CctpChain {
             min_fee_reverts: false,
             receive_reverts_all: false,
             receive_reverts_nonces: HashSet::new(),
+            receive_call_errors: HashMap::new(),
+            base_fee: 1_000_000_000,
+            priority_fee: 1_000_000_000,
             auto_mine: false,
             approve_noop: false,
         }
@@ -579,6 +589,19 @@ impl CctpChain {
             txs,
         });
         number
+    }
+
+    /// Drops a pooled transaction, as a node that evicts it from its mempool:
+    /// it is gone until someone sends it again.
+    pub fn evict(&mut self, hash: B256) -> bool {
+        let before = self.pending.len();
+        self.pending.retain(|p| p.hash != hash);
+        self.pending.len() != before
+    }
+
+    /// Whether a transaction waits in the pool.
+    pub fn is_pending(&self, hash: B256) -> bool {
+        self.pending.iter().any(|p| p.hash == hash)
     }
 
     /// Puts a pooled transaction first, as on a competing chain that saw it
@@ -1302,6 +1325,20 @@ impl CctpChain {
         Ok(Value::Array(out))
     }
 
+    /// The error set for a `receiveMessage` call of this method, if any.
+    fn receive_call_error(&self, method: &str, input: &[u8]) -> Option<(i64, String)> {
+        if self.receive_call_errors.is_empty()
+            || !sel_is::<IMessageTransmitterV2::receiveMessageCall>(input)
+        {
+            return None;
+        }
+        let c = IMessageTransmitterV2::receiveMessageCall::abi_decode(input, true).ok()?;
+        let m = MessageV2::decode(&c.message).ok()?;
+        self.receive_call_errors
+            .get(&(method.to_string(), m.nonce))
+            .cloned()
+    }
+
     /// The JSON-RPC surface. `code_override` lets an endpoint answer
     /// `eth_getCode` differently from the chain (see `Endpoint`).
     pub fn handle(&mut self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
@@ -1314,10 +1351,10 @@ impl CctpChain {
             "eth_gasPrice" => Ok(json!("0x3b9aca00")),
             "eth_maxPriorityFeePerGas" => Ok(json!("0x3b9aca00")),
             "eth_feeHistory" => Ok(json!({
-                "baseFeePerGas": ["0x3b9aca00", "0x3b9aca00"],
+                "baseFeePerGas": [format!("0x{:x}", self.base_fee), format!("0x{:x}", self.base_fee)],
                 "gasUsedRatio": [0.5],
                 "oldestBlock": "0x9",
-                "reward": [["0x3b9aca00"]]
+                "reward": [[format!("0x{:x}", self.priority_fee)]]
             })),
             "eth_getBalance" => {
                 let a = addr(&params[0])?;
@@ -1367,6 +1404,9 @@ impl CctpChain {
                     Address::ZERO
                 };
                 let to = addr(&call["to"])?;
+                if let Some(e) = self.receive_call_error(method, &input) {
+                    return Err(e);
+                }
                 let mut st = self.state.clone();
                 // Calls see the head block's number.
                 let (r, _) = self.run(&mut st, from, to, &input, self.head(), B256::ZERO);

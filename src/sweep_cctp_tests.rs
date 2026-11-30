@@ -108,6 +108,14 @@ impl World {
     /// `chains.toml` with Base's token on a `cctp_burn` target to the fake
     /// Polygon, `max` 10 USDC, and the given `others`.
     fn config(&self, others: &str) -> ChainConfig {
+        let mut chain = self.chains(others).remove(0);
+        // Fewer blocks to bury in the tests than the two-endpoint floor asks for.
+        chain.block_offset_from_head = OFFSET;
+        chain
+    }
+
+    /// Both networks of that `chains.toml`: Base first, then Polygon.
+    fn chains(&self, others: &str) -> Vec<ChainConfig> {
         let (src, dst) = (
             self.src.lock().unwrap().dep.clone(),
             self.dst.lock().unwrap().dep.clone(),
@@ -156,12 +164,7 @@ allowed_token_addresses = ["{dest_token}"]
             dest_token = dst.token,
             recipient = self.recipient,
         );
-        let mut chain = parse_chains_toml(&toml)
-            .expect("test config loads")
-            .remove(0);
-        // Fewer blocks to bury in the tests than the two-endpoint floor asks for.
-        chain.block_offset_from_head = OFFSET;
-        chain
+        parse_chains_toml(&toml).expect("test config loads")
     }
 
     fn sweeper(&self, chain: ChainConfig) -> Sweeper {
@@ -3478,3 +3481,7 @@ async fn req_sw_18_the_mint_check_refuses_every_mismatch() {
         }
     }
 }
+
+/// F-005 T-005-09: the relayer, on the destination.
+#[path = "sweep_relay_tests.rs"]
+mod relay;

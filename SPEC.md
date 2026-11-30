@@ -1,6 +1,6 @@
 # evmhot — System Specification
 
-**Version:** 0.2.8 · **Status:** draft for review · **Owner:** @pandres95
+**Version:** 0.2.9 · **Status:** draft for review · **Owner:** @pandres95
 
 ## 0. How to read this document
 
@@ -16,6 +16,7 @@ yet are marked **(not built)**, and `PLAN.md` §4 names the feature that builds 
 | Version | Date | Change |
 |---|---|---|
 | 0.1.0 | 2026-11-09 | The service as it ran: registration, detection, sweeps, faucet, webhooks, store, API |
+| 0.2.9 | 2026-11-30 | Amendment 0008, revision R1: a part stops being relayed after 5 mined reverts until it is re-attested or relayed by someone else; a relay intent sent to review pauses that relayer and raises `sweep_review`; a relayer refuses to start when the deposit and faucet mnemonics derive the same address |
 | 0.2.8 | 2026-11-26 | Amendment 0008 **(not built)**: the `cctp_burn` target kind (Base USDC burned over CCTP V2 and minted to the Polygon reserve), the sender check before a burn, the relayer key, `deposit_swept` 1.1.0 |
 | 0.2.7 | 2026-11-26 | Repair: restores §6.2, §6.3, `REQ-DT-9` and the withdrawn `REQ-DT-10`, which the 0.2.5 edit dropped; 0006's retry rule becomes `REQ-DT-11`; adds `REQ-FC-3` |
 | 0.2.6 | 2026-11-23 | Amendment 0007: `faucet_low` when a faucet's balance is below its network's floor |
@@ -127,9 +128,11 @@ One process. For each configured network it runs a **monitor** and a **sweeper**
   store, or included in a webhook.
 - `REQ-KY-4` A change of deposit mnemonic strands every existing address. The deposit mnemonic MUST NOT change while
   any registration exists.
-- `REQ-KY-5` **(not built)** The **relayer**, which relays `cctp_burn` mints (`REQ-SW-18`), is the faucet mnemonic's
+- `REQ-KY-5` The **relayer**, which relays `cctp_burn` mints (`REQ-SW-18`), is the faucet mnemonic's
   address at index 1. It pays only for relays, and the faucet tops it up on the destination (`REQ-FC-1`). Exactly one
-  process may use a relayer key, so environments MUST use different faucet mnemonics. (Amendment 0008.)
+  process may use a relayer key, so environments MUST use different faucet mnemonics. When a relayer is configured,
+  evmhot refuses to start if the deposit mnemonic derives the relayer's address at index 1, so a relayer is never a
+  deposit address. (Amendment 0008, R1.)
 
 ### 5.2 Registration
 
@@ -197,7 +200,7 @@ One process. For each configured network it runs a **monitor** and a **sweeper**
 ### 6.3 Gas
 
 - `REQ-FC-1` Before a sweep, the sweeper checks the deposit address's native balance against the gas the sweep needs,
-  and asks the faucet to top it up if short. **(not built, amendment 0008)** The faucet funds the relayer (`REQ-KY-5`) the same way.
+  and asks the faucet to top it up if short. (Amendment 0008.) The faucet funds the relayer (`REQ-KY-5`) the same way.
 - `REQ-FC-2` A faucet with too little balance makes sweeps wait; it never marks a deposit swept.
 - `REQ-FC-3` A faucet top-up counts as sent once it is broadcast. The faucet records each one per address. While
   it is recent (2 minutes once confirmed; 10 minutes while unconfirmed or after "already known"; 90 s after "nonce too low"), a
@@ -255,7 +258,7 @@ One process. For each configured network it runs a **monitor** and a **sweeper**
   the deposits in one transaction, together with that address and token's `balance_shortfall` deposits
   (`review_self_resolved`, only when the receipt matches), and an operator retry is refused meanwhile. A sweep unmined with its nonce
   free raises `sweep_stuck` once after 30 minutes.
-  Only an intent never signed is dropped. **(not built, amendment 0008)** The same rules hold for the relayer's relay intents (`REQ-SW-18`).
+  Only an intent never signed is dropped. **(built for relays, F-005 T-005-09, except the 5,000-block watch after review; amendment 0008)** The same rules hold for the relayer's relay intents (`REQ-SW-18`).
 - `REQ-SW-14` A deposit enters `needs_review`, and is not swept until an operator releases it, when its sweep's
   receipt holds no matching `Transfer` or a different amount, or its nonce was used by another transaction
   (`sweep_review`); when, for a `REQ-SW-12` or `REQ-SW-15` target, the address holds less than the live deposits owe
@@ -300,7 +303,7 @@ One process. For each configured network it runs a **monitor** and a **sweeper**
   - Both empty, or both an EIP-7702 delegation designator (`0xef0100` and 20 bytes): the burn may proceed.
   - Both other code: the deposit enters `needs_review` (`contract_sender`).
   - A failed read or a disagreement: no burn this pass. After an hour of that, `sender_unchecked`, then hourly.
-- `REQ-SW-18` **(attestation built, F-005 T-005-07; the mint lookup built, T-005-08; the relay not built)** For each part in flight, evmhot polls the attestation API for the burn's message, no
+- `REQ-SW-18` **(attestation built, F-005 T-005-07; the mint lookup built, T-005-08; the relay built, T-005-09; `cctp_unminted` not built)** For each part in flight, evmhot polls the attestation API for the burn's message, no
   sooner than 10 minutes after the burn, then once a minute. A 404 or empty answer is pending; a 429 pauses every
   attestation request for 5 minutes.
   - **The mint:** it passes only if a destination receipt holds the transmitter's `MessageReceived` with the part's
@@ -313,7 +316,11 @@ One process. For each configured network it runs a **monitor** and a **sweeper**
     open relay intent per relayer, oldest ready part first. An intent's part never changes.
   - **Before a relay intent's first signature**, evmhot simulates it and signs nothing that would revert; a re-sign at
     an existing intent's nonce is never refused for that. Each simulated or mined revert
-    backs that part off (1 minute doubling to 60), and the fifth raises `relay_failing`, then hourly.
+    backs that part off (1 minute doubling to 60), and the fifth raises `relay_failing`, then hourly. After 5 mined
+    reverts carrying the part's current attestation, evmhot relays that part no more until it is re-attested or
+    someone else relays it (amendment 0008 R1); the count is kept in the store, so a restart does not reset it.
+  - **A relay intent sent to review** (its nonce used by a transaction evmhot did not record) raises `sweep_review`,
+    then hourly, and pauses that network's relayer until restart (amendment 0008 R1).
   - **Before any relay rebroadcast or re-sign**, evmhot reads `usedNonces` and the message's `expirationBlock`. If the
     nonce is used, the part settles from that mint and the open relay is left to be mined and revert. If the message
     has expired or expires within 100 blocks, evmhot re-attests it (`POST /v2/reattest/{nonce}`) and re-signs at the
@@ -453,7 +460,7 @@ more is owed (amendment 0004).
 - `REQ-OB-4` An alert is a log line starting `EVMHOT_ALERT kind=<kind> network=<network>`, with the deposit's identity
   and transaction where there are some. Kinds: `sweep_review`, `balance_shortfall`, `no_sender`, `pair_blocked`
   (review or failed blockers only), `dust`, `settled_without_sweep`, `native_sweep_failed`, `review_self_resolved`,
-  `sweep_stuck`, `notify_failed`, `faucet_low` (amendment 0007), `cctp_config` (amendment 0008), `contract_sender`, `sender_unchecked` (amendment 0008), `cctp_unminted` and `relay_failing` (amendment 0008, not built), and with `REQ-OB-1`/`REQ-OB-2` `lag` and `provider`. `dust` and `pair_blocked` are raised once per deposit
+  `sweep_stuck`, `notify_failed`, `faucet_low` (amendment 0007), `cctp_config` (amendment 0008), `contract_sender`, `sender_unchecked` (amendment 0008), `relay_failing` (amendment 0008), `cctp_unminted` (amendment 0008, not built), and with `REQ-OB-1`/`REQ-OB-2` `lag` and `provider`. `dust` and `pair_blocked` are raised once per deposit
   and blocking state. (Amendment 0004.)
 - `REQ-FC-4` Per network, evmhot reads the faucet's balance every 5 minutes and raises `faucet_low` when it is below
   the chain's `faucet_low_balance` (wei; default 20 × `existential_deposit`; zero is refused at load): on the first
@@ -474,11 +481,11 @@ more is owed (amendment 0004).
 - `INV-6` No sweep sends a token to a target that does not admit it (`REQ-SW-8`).
 - `INV-7` No deposit is marked swept (by a receipt or by `REQ-SW-3`) or released by an operator while a sweep intent
   covering it is pending, and a deposit is settled only by its recorded sweeps once nothing is left owed
-  (`REQ-SW-13`). **(not built)** Except that a passed mint relayed by someone else settles its `cctp_burn` part while
+  (`REQ-SW-13`). Except that a passed mint relayed by someone else settles its `cctp_burn` part while
   the relayer's intent for it is open (`REQ-SW-18`).
 - `INV-8` Every transaction mined from a deposit address is a recorded sweep, a recorded approval or accepted burn
   (`REQ-SW-16`), or belongs to an open intent (`REQ-SW-13`).
-- `INV-9` **(not built)** Every transaction mined from the relayer belongs to a recorded relay intent (`REQ-SW-18`).
+- `INV-9` Every transaction mined from the relayer belongs to a recorded relay intent (`REQ-SW-18`).
 
 What this version does not protect, stated plainly:
 

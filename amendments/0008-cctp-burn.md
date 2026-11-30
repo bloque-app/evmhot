@@ -16,6 +16,21 @@ checked read-only on Base and Polygon mainnet on 26 Nov: the contracts are wired
 and 7, the per-message burn limit for USDC is 10,000,000 USDC, and the destination minter maps Base USDC to Polygon
 USDC. The implementation re-reads them from the deployed contracts, not from this text.
 
+**Revision R1 (2026-11-30, `SPEC.md` 0.2.9), from the review of the relayer (evmhot#34).** Three limits, so a
+relayer that keeps failing stops spending and says so:
+
+- **A revert cap.** After 5 mined reverts carrying a part's current attestation, evmhot relays that part no more
+  until it is re-attested or someone else relays it (an operator can relay by hand, since the destination caller is
+  zero). The count is read from the stored failed relay intents, so a restart does not reset it. `relay_failing` is
+  unchanged. Before R1, A4 backed a part off without end, so a relay that passed simulation and reverted on chain cost
+  one reverted transaction an hour, for ever.
+- **A pause on review.** A relay intent sent to review, because a transaction evmhot did not record used its nonce,
+  raises `sweep_review`, then hourly, and pauses that network's relayer until restart. Another process may be using
+  the relayer key (A5), and signing on would only conflict with it.
+- **A startup guard.** When any relayer is configured, evmhot refuses to start if the deposit mnemonic derives the
+  relayer's address at index 1, so a relayer is never also a deposit address. Configurations without a `cctp_burn`
+  target are not checked.
+
 ## A1 — the `cctp_burn` target kind
 
 `REQ-SW-6` gains a fourth kind, `cctp_burn`: a sweep that burns the token on its network through Circle's CCTP V2 and
@@ -258,6 +273,7 @@ attestation, and the relay and mint parameters (A1a); relay intents. `REQ-SW-13`
 | New | `REQ-SW-16`, `REQ-SW-17`, `REQ-SW-18`, `REQ-SW-19`, `REQ-KY-5`, `REQ-WH-12`, `INV-9` |
 | Revised | `REQ-SW-2` (a target scoped to its clients), `REQ-SW-6` (kind `cctp_burn`; a hold releases each deposit to its registration's route), `REQ-SW-3` (not for a deposit with a part in flight), `REQ-SW-13` (covers the relayer), `REQ-SW-14` and `REQ-SW-15` (parts in flight count as paid), `REQ-FC-1` (the faucet also funds the relayer), `REQ-WH-4` (the top-level `sweep_tx_hash`), `REQ-WH-11` (contract 1.1.0, and a field that changes how others are read is gated), `REQ-OB-4` (kinds `contract_sender`, `sender_unchecked`, `cctp_unminted`, `cctp_config`, `relay_failing`), `INV-5`, `INV-7`, `INV-8` |
 | Withdrawn | none |
+| Revised by R1 (0.2.9) | `REQ-SW-18` (the revert cap; the pause on review), `REQ-KY-5` (the startup guard) |
 
 `REQ-SW-9` and `REQ-SW-10` keep their text; for `cctp_burn` they apply to the mint, on the destination (A1).
 

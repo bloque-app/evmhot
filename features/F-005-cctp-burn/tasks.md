@@ -41,7 +41,26 @@
     Until then such a deposit stays `burned`, settled by its mints, and its every-part-minted moment is logged.
 - T-005-09 Relayer (faucet index 1): the relay loop, relay intents, simulation before signing, per-part backoff and
   `relay_failing`, `usedNonces` and expiry before every resend, re-attestation with a fee bump, and its gas through
-  `ensure_gas`.
+  `ensure_gas`. Done (`sweeper_relay.rs`): the loop runs in the destination network's own sweeper (its provider and
+  its faucet), only on a network a `cctp_burn` target names as its destination. A simulated revert closes the intent
+  `dropped`, unsigned, and the loop takes the next ready part in the same pass. A lost relay (nonce used by another)
+  is still rebroadcast and repriced, never re-signed for a message, so the relayer's nonce is consumed; its revert is
+  not counted. A relay whose message expired is sent as it is until the source's sweeper records a re-attestation,
+  then re-signed.
+  - [x] PR #34 review: a part's own failure (stored data that does not decode, a nonce that does not parse, a
+    node's deterministic answer to the simulation or gas estimate) closes an unsigned intent `dropped` and backs
+    the part off; transport failures wait, and count as the part's after 10 in a row; a signed intent is never
+    closed that way. A relay unmined with its nonce free raises `sweep_stuck` once per intent after 30 minutes of
+    passes, and is repriced when either fee field is below the estimate; broadcast errors are warned about at most
+    every 10 minutes per intent. After 5 mined reverts for its current attestation a part is not relayed again
+    until it is attested again or someone relays it (counted from the stored `failed` intents, so it survives a
+    restart). A relayer nonce used by a transaction not ours for 64 blocks closes the intent `review`, raises
+    `sweep_review` and pauses the relayer on that network until restart. Startup refuses equal `MNEMONIC` and
+    `FAUCET_MNEMONIC` only when a `cctp_burn` destination exists (`REQ-KY-2`).
+  - [x] The revert cap, the pause on review and the startup guard are in amendment 0008 as revision R1
+    (`SPEC.md` 0.2.9, `REQ-SW-18`, `REQ-KY-5`).
+  - [ ] Left: the 5,000-block watch of a relay intent after review (`REQ-SW-13`). Backoff and failure counts are
+    in memory.
 - T-005-10 `deposit_swept` 1.1.0: the fields, the top-level `sweep_tx_hash`, the contract test and notify delivery.
   - [ ] A `burned` deposit whose every part is minted moves to `swept`, in the same transaction as its
     `deposit_swept` outbox rows (registration and notify URL), its `sweeps[]` built from the minted parts (moved

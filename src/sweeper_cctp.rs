@@ -23,10 +23,11 @@
 //! verdict is stored per deposit, and the first stored verdict stands.
 //!
 //! Attestation (T-005-07) is `sweeper_attest.rs`; the mint lookup (T-005-08)
-//! is `sweeper_mint.rs`, and a part found minted there is `minted`.
+//! is `sweeper_mint.rs`, and a part found minted there is `minted`. The relay
+//! of an attested part whose nonce is unused (T-005-09) is `sweeper_relay.rs`,
+//! run by the destination network's sweeper.
 //!
 //! Left for later tasks:
-//! - T-005-09: the relay, for an attested part whose nonce is unused.
 //! - T-005-10: `deposit_swept` 1.1.0, and moving a burned deposit whose every
 //!   part is minted to `swept`, in one transaction with its outbox rows.
 

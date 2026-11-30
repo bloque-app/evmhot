@@ -49,7 +49,7 @@ use faucet::Faucet;
 use monitor::Monitor;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use sweeper::{RetryGate, Sweeper};
+use sweeper::{check_relayer_mnemonics, relay_destinations, Relayer, RetryGate, Sweeper};
 use traits::Service;
 use wallet::Wallet;
 use webhook::{WebhookDeliverer, WebhookRetryService};
@@ -352,6 +352,10 @@ impl HotWalletService {
         db.blocking(move |db| crate::cctp_routes::refuse_config_change(db, &chains_for_check))
             .await?;
 
+        // REQ-KY-2, REQ-KY-5: a relayer must not be a deposit address. Checked
+        // only when a `cctp_burn` destination makes one.
+        check_relayer_mnemonics(&config.chains, &config.mnemonic, &config.faucet_mnemonic)?;
+
         let wallet = Wallet::new(config.mnemonic.clone());
 
         let mut chains = Vec::with_capacity(config.chains.len());
@@ -407,6 +411,9 @@ impl HotWalletService {
         // API pauses the requests of all of them (and no HTTP client is built
         // until a part first needs one).
         let attestation = attestation_client::AttestationHub::new();
+        // REQ-KY-5: only a network a `cctp_burn` target names as its
+        // destination gets the relayer; no other derives its key.
+        let relay_on = relay_destinations(&self.config.chains);
         for ctx in &self.chains {
             for route in ctx.cfg.sweep_route_log_lines() {
                 tracing::info!("[{}] Sweep routing: {route}", ctx.cfg.name);
@@ -461,6 +468,10 @@ impl HotWalletService {
                         .push(crate::rpc_pool::connect_provider(std::slice::from_ref(url)).await?);
                 }
                 sweeper = sweeper.with_sender_endpoints(endpoints);
+            }
+            if relay_on.contains(&ctx.cfg.name) {
+                sweeper = sweeper
+                    .with_relayer(Relayer::from_faucet_mnemonic(&self.config.faucet_mnemonic)?);
             }
             let chain_name = ctx.cfg.name.clone();
             tokio::spawn(async move {

@@ -4,6 +4,10 @@ mod attest_leg;
 mod cctp_leg;
 #[path = "sweeper_mint.rs"]
 mod mint_leg;
+#[path = "sweeper_relay.rs"]
+mod relay_leg;
+
+pub use relay_leg::{check_relayer_mnemonics, relay_destinations, Relayer};
 
 use crate::{
     config::{next_sweep_part, ChainConfig, SweepTarget, TargetKind},
@@ -74,6 +78,11 @@ pub struct Sweeper {
     /// transaction the API reported, and how far the log search has gone. In
     /// memory: after a restart the search starts again at the stored head.
     mint_lookup: std::sync::Mutex<mint_leg::MintLookup>,
+    /// The relayer, on a network that a `cctp_burn` target names as its
+    /// destination (`REQ-KY-5`); none everywhere else.
+    relayer: Option<relay_leg::Relayer>,
+    /// Each part's relay reverts and backoff (`REQ-SW-18`). In memory.
+    relay_memory: std::sync::Mutex<relay_leg::RelayMemory>,
     /// Test-only: the `eth_getCode` reads of the sender check made so far.
     #[cfg(test)]
     code_reads: std::sync::atomic::AtomicU64,
@@ -192,6 +201,8 @@ impl Sweeper {
             attestation: None,
             attest_polls: std::sync::Mutex::new(HashMap::new()),
             mint_lookup: std::sync::Mutex::new(mint_leg::MintLookup::default()),
+            relayer: None,
+            relay_memory: std::sync::Mutex::new(relay_leg::RelayMemory::default()),
             #[cfg(test)]
             code_reads: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -350,6 +361,11 @@ impl Sweeper {
         // after attestation so a part attested this pass is looked for at once.
         if let Err(e) = self.find_mints().await {
             warn!("[{}] mint lookup pass failed: {:?}", self.chain.name, e);
+        }
+        // REQ-SW-18: on a `cctp_burn` destination, the relayer relays the
+        // attested parts nobody has relayed; nothing on any other network.
+        if let Err(e) = self.relay_parts().await {
+            warn!("[{}] relay pass failed: {:?}", self.chain.name, e);
         }
         Ok(())
     }
@@ -2212,6 +2228,14 @@ impl Sweeper {
 #[cfg(test)]
 pub(crate) mod mint_leg_for_tests {
     pub(crate) use super::mint_leg::{evaluate_mint_receipt, MintExpectations, MintVerdict};
+}
+
+/// The relayer's backoff and key index, for its tests.
+#[cfg(test)]
+pub(crate) mod relay_leg_for_tests {
+    pub(crate) use super::relay_leg::{
+        backoff_secs, RELAYER_INDEX, RELAY_REVERT_CAP, RELAY_WAIT_LIMIT,
+    };
 }
 
 /// The burn receipt check, for the source leg's tests.

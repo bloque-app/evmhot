@@ -841,6 +841,15 @@ impl Db {
         }
     }
 
+    /// Attested parts whose destination is this network, oldest first: what
+    /// the relayer may relay (`REQ-SW-18`).
+    pub fn attested_cctp_parts_for_destination(&self, destination: &str) -> Result<Vec<CctpPart>> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.attested_cctp_parts_for_destination(destination),
+            DbInner::Postgres(p) => p.attested_cctp_parts_for_destination(destination),
+        }
+    }
+
     /// `burning` -> `burned`: the burn is accepted. False when the part is not `burning`.
     pub fn mark_cctp_part_burned(&self, id: i64, burn: &BurnRecord) -> Result<bool> {
         match self.inner.as_ref() {
@@ -947,6 +956,32 @@ impl Db {
         match self.inner.as_ref() {
             DbInner::Sqlite(s) => s.cctp_relay_intents_for_part(part_id),
             DbInner::Postgres(p) => p.cctp_relay_intents_for_part(part_id),
+        }
+    }
+
+    /// Counts one more pass that an open relay intent waited unmined, and
+    /// returns the count (reset when it is signed again).
+    pub fn bump_cctp_relay_intent_passes(&self, id: i64) -> Result<u64> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.bump_cctp_relay_intent_passes(id),
+            DbInner::Postgres(p) => p.bump_cctp_relay_intent_passes(id),
+        }
+    }
+
+    /// Records the destination block at which a relay intent's nonce was first
+    /// seen used with no receipt of ours, and returns the first such block.
+    pub fn note_cctp_relay_nonce_used_block(&self, id: i64, block: u64) -> Result<u64> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.note_cctp_relay_nonce_used_block(id, block),
+            DbInner::Postgres(p) => p.note_cctp_relay_nonce_used_block(id, block),
+        }
+    }
+
+    /// The highest nonce any relay intent on this destination was signed at.
+    pub fn highest_cctp_relay_nonce(&self, chain: &str) -> Result<Option<u64>> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.highest_cctp_relay_nonce(chain),
+            DbInner::Postgres(p) => p.highest_cctp_relay_nonce(chain),
         }
     }
 
