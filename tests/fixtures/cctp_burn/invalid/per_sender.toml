@@ -1,4 +1,4 @@
-# expect: per_transfer
+# expect: is per_transfer, not per_sender
 [[chains]]
 name = "base"
 chain_id = 8453

@@ -1,4 +1,4 @@
-# expect: http(s)
+# expect: a client URL is http(s), with a host and no credentials
 [[chains]]
 name = "base"
 chain_id = 8453

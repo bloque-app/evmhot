@@ -1,4 +1,4 @@
-# expect: clients
+# expect: clients is required and must not be empty
 [[chains]]
 name = "base"
 chain_id = 8453

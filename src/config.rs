@@ -164,7 +164,6 @@ impl ClientUrl {
     /// query or fragment (even an empty one), a trailing slash after the
     /// root, or no host.
     pub fn parse_config(raw: &str) -> Result<Self> {
-        let raw = raw.trim();
         let url = url::Url::parse(raw).with_context(|| format!("not a URL: {raw}"))?;
         if raw.contains('?') || raw.contains('#') {
             bail!("{raw}: a client URL has no query or fragment");
@@ -181,7 +180,6 @@ impl ClientUrl {
     /// not one that can match any client (not http(s), credentials, a query
     /// or a fragment).
     pub fn of_registration(raw: &str) -> Option<Self> {
-        let raw = raw.trim();
         if raw.contains('?') || raw.contains('#') {
             return None;
         }
@@ -1206,42 +1204,52 @@ fn check_admits_only(
     token_targets: &HashMap<String, SweepTarget>,
 ) -> Result<()> {
     let default_norm = normalize_token_address(default_target);
-    // Where every token goes (None = held, goes nowhere).
-    let route = |token: &str| -> Option<String> {
+    // Every address a token's deposits can go to: its target, the `others`
+    // target of a cctp_burn target, or else its treasury or the default. A
+    // held target goes nowhere.
+    let routes = |token: &str| -> Vec<String> {
         if let Some(target) = token_targets.get(token) {
-            return target.address.clone();
-        }
-        Some(
-            token_treasuries
-                .get(token)
+            return target
+                .address
+                .iter()
+                .chain(target.cctp.iter().filter_map(|c| c.others.address.as_ref()))
                 .cloned()
-                .unwrap_or_else(|| default_norm.clone()),
-        )
-    };
-    let mut guarded: Vec<(&String, &SweepTarget)> = token_targets
-        .iter()
-        .filter(|(_, t)| t.admits_only)
-        .collect();
-    guarded.sort_by(|a, b| a.0.cmp(b.0));
-    for (token, target) in guarded {
-        let Some(address) = target.address.as_deref() else {
-            continue;
-        };
-        if default_norm == address {
-            bail!(
-                "Chain '{chain}': token_targets[{token}] admits only that token, but address \
-                 {address} is also the network default target, which the native coin and every \
-                 token without a target of its own use"
-            );
+                .collect();
         }
-        let mut others: Vec<&String> = allowed_tokens.iter().filter(|t| *t != token).collect();
-        others.sort();
-        for other in others {
-            if route(other).as_deref() == Some(address) {
+        vec![token_treasuries
+            .get(token)
+            .cloned()
+            .unwrap_or_else(|| default_norm.clone())]
+    };
+    let mut tokens: Vec<&String> = token_targets.keys().collect();
+    tokens.sort();
+    for token in tokens {
+        let target = &token_targets[token];
+        let mut guarded: Vec<(String, &SweepTarget)> =
+            vec![(format!("token_targets[{token}]"), target)];
+        if let Some(cctp) = &target.cctp {
+            guarded.push((format!("token_targets[{token}].others"), &cctp.others));
+        }
+        for (label, t) in guarded {
+            let Some(address) = t.address.as_deref().filter(|_| t.admits_only) else {
+                continue;
+            };
+            if default_norm == address {
                 bail!(
-                    "Chain '{chain}': token_targets[{token}] admits only that token, but token \
-                     {other} is also routed to {address}"
+                    "Chain '{chain}': {label} admits only that token, but address \
+                     {address} is also the network default target, which the native coin and every \
+                     token without a target of its own use"
                 );
+            }
+            let mut others: Vec<&String> = allowed_tokens.iter().filter(|t| *t != token).collect();
+            others.sort();
+            for other in others {
+                if routes(other).iter().any(|a| a == address) {
+                    bail!(
+                        "Chain '{chain}': {label} admits only that token, but token \
+                         {other} is also routed to {address}"
+                    );
+                }
             }
         }
     }
@@ -1692,7 +1700,7 @@ allowed_token_addresses = ["0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"]
     #[test]
     fn req_sw_16_invalid_examples_are_refused_naming_the_field() {
         let invalid = fixtures_in(&fixture_dir().join("invalid"));
-        assert!(invalid.len() >= 25, "{} examples", invalid.len());
+        assert!(invalid.len() >= 32, "{} examples", invalid.len());
         for (name, content) in invalid {
             let expect = content
                 .lines()
@@ -1737,6 +1745,7 @@ allowed_token_addresses = ["0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"]
             "HTTPS://Client.Example.INVALID/hooks/reserve",
             "https://client.example.invalid:443/hooks/reserve",
             "https://CLIENT.example.invalid:443/hooks/reserve",
+            // Url::parse drops leading and trailing ASCII space, as reqwest does.
             "  https://client.example.invalid/hooks/reserve  ",
         ] {
             assert!(client.matches(url), "{url}");
@@ -1757,6 +1766,9 @@ allowed_token_addresses = ["0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"]
             "https://client.example.invalid/hooks/reserve?x=1",
             "https://client.example.invalid/hooks/reserve?",
             "https://client.example.invalid/hooks/reserve#frag",
+            // Unicode whitespace is not trimmed: it is delivered to a different path.
+            "https://client.example.invalid/hooks/reserve\u{a0}",
+            "\u{a0}https://client.example.invalid/hooks/reserve",
         ] {
             assert!(!client.matches(url), "{url}");
         }
