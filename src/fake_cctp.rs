@@ -213,6 +213,9 @@ pub struct CctpChain {
     pub receive_reverts_nonces: HashSet<B256>,
     /// `send_raw` mines a block with the transaction at once.
     pub auto_mine: bool,
+    /// `approve` succeeds (with its `Approval` log) but leaves the allowance
+    /// as it was: a token that does not keep what it is given.
+    pub approve_noop: bool,
 }
 
 pub type SharedCctp = Arc<Mutex<CctpChain>>;
@@ -270,6 +273,7 @@ impl CctpChain {
             receive_reverts_all: false,
             receive_reverts_nonces: HashSet::new(),
             auto_mine: false,
+            approve_noop: false,
         }
     }
 
@@ -327,6 +331,28 @@ impl CctpChain {
     /// Code at an address (the sender checks): none is `Bytes::new()`.
     pub fn set_code(&mut self, a: Address, code: Bytes) {
         self.code.insert(a, code);
+    }
+
+    /// An allowance already on chain (an earlier approval, or one to a
+    /// messenger the configuration no longer names). For the sweeper's tests.
+    pub fn set_allowance(&mut self, owner: Address, spender: Address, value: U256) {
+        self.everywhere(|s| {
+            s.allowance.insert((owner, spender), value);
+        });
+    }
+
+    /// Rewrites a mined transaction's logs, so its receipt shows something
+    /// other than what ran (a contract that emits differently from its
+    /// source, say). For the sweeper's receipt-check tests. False when the
+    /// transaction is not mined.
+    pub fn tamper_logs(&mut self, hash: B256, f: impl FnOnce(&mut Vec<RawLog>)) -> bool {
+        for b in &mut self.blocks {
+            if let Some(t) = b.txs.iter_mut().find(|t| t.tx.hash == hash) {
+                f(&mut t.logs);
+                return true;
+            }
+        }
+        false
     }
 
     pub fn set_burn_limit(&mut self, token: Address, limit: U256) {
@@ -661,7 +687,9 @@ impl CctpChain {
         let tok = self.dep.token;
         if sel_is::<IErc20::approveCall>(input) {
             let c = IErc20::approveCall::abi_decode(input, true).map_err(|e| e.to_string())?;
-            st.allowance.insert((caller, c.spender), c.value);
+            if !self.approve_noop {
+                st.allowance.insert((caller, c.spender), c.value);
+            }
             logs.push(RawLog::of(
                 tok,
                 &IErc20::Approval {

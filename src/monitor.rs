@@ -517,6 +517,13 @@ impl Monitor {
             token_decimals: Some(token_info.decimals),
         };
         let outbox = self.build_deposit_detected_outbox(&deposit_info).await?;
+        // REQ-SW-19: detection logs the route of each deposit of a cctp_burn token.
+        let route_line = outbox.as_ref().and_then(|o| {
+            crate::cctp_routes::route_log_line(
+                &self.chain.target_for_token(&token_addr_str),
+                &o.webhook_url,
+            )
+        });
         let deposit = NewErc20Deposit {
             chain: self.chain.name.clone(),
             tx_hash: tx_hash_str.clone(),
@@ -534,6 +541,12 @@ impl Monitor {
             .await?;
         if is_new_deposit {
             self.deliverer.notify_worker();
+            if let Some(line) = route_line {
+                info!(
+                    "[{}] deposit {}:{} of {}: {line}",
+                    self.chain.name, tx_hash_str, log_index, token_addr_str
+                );
+            }
         }
 
         Ok(is_new_deposit)

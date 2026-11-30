@@ -177,7 +177,7 @@ One process. For each configured network it runs a **monitor** and a **sweeper**
   Several deposits of one token to one address can therefore be settled by one sweep; each of them is then marked swept
   by that sweep. `REQ-SW-12` overrides this for targets that need a refund address.
 - `REQ-SW-2` A sweep goes to the token's sweep target on that network. A token with no target of its own uses the
-  network's default target. The native coin always uses the default target. **(not built, amendment 0008)** A `cctp_burn` target
+  network's default target. The native coin always uses the default target. (Amendment 0008.) A `cctp_burn` target
   serves only its listed clients; every other registration's deposits of the token go to its `others` target
   (`REQ-SW-19`). A `cctp_burn` target is never a network's default target.
 - `REQ-SW-3` A token deposit whose address holds a zero balance of the token is retried for 10 passes and then marked
@@ -213,7 +213,7 @@ One process. For each configured network it runs a **monitor** and a **sweeper**
     the same for every deposit address.
   - `hold`: no sweep. Deposits are detected, stored and notified with `deposit_detected`, and stay in
     their deposit addresses until the token's target changes to another kind. Changing it releases every held
-    deposit to the new target. (Amendment 0003.) **(not built, amendment 0008)** Each held deposit is released to
+    deposit to the new target. (Amendment 0003.) (Amendment 0008.) Each held deposit is released to
     the target its registration now routes to (`REQ-SW-19`); the others stay held.
   - `cctp_burn` **(not built)**: a burn through Circle's CCTP V2 that mints the token to a recipient on another
     configured network, the **destination** (§6.7). The mint is the transfer into the target for `REQ-SW-9`, and its
@@ -453,7 +453,7 @@ more is owed (amendment 0004).
 - `REQ-OB-4` An alert is a log line starting `EVMHOT_ALERT kind=<kind> network=<network>`, with the deposit's identity
   and transaction where there are some. Kinds: `sweep_review`, `balance_shortfall`, `no_sender`, `pair_blocked`
   (review or failed blockers only), `dust`, `settled_without_sweep`, `native_sweep_failed`, `review_self_resolved`,
-  `sweep_stuck`, `notify_failed`, `faucet_low` (amendment 0007), `contract_sender`, `sender_unchecked`, `cctp_unminted`, `cctp_config` and `relay_failing` (amendment 0008, not built), and with `REQ-OB-1`/`REQ-OB-2` `lag` and `provider`. `dust` and `pair_blocked` are raised once per deposit
+  `sweep_stuck`, `notify_failed`, `faucet_low` (amendment 0007), `cctp_config` (amendment 0008), `contract_sender`, `sender_unchecked`, `cctp_unminted` and `relay_failing` (amendment 0008, not built), and with `REQ-OB-1`/`REQ-OB-2` `lag` and `provider`. `dust` and `pair_blocked` are raised once per deposit
   and blocking state. (Amendment 0004.)
 - `REQ-FC-4` Per network, evmhot reads the faucet's balance every 5 minutes and raises `faucet_low` when it is below
   the chain's `faucet_low_balance` (wei; default 20 × `existential_deposit`; zero is refused at load): on the first
@@ -477,7 +477,7 @@ more is owed (amendment 0004).
   (`REQ-SW-13`). **(not built)** Except that a passed mint relayed by someone else settles its `cctp_burn` part while
   the relayer's intent for it is open (`REQ-SW-18`).
 - `INV-8` Every transaction mined from a deposit address is a recorded sweep, a recorded approval or accepted burn
-  (not built, `REQ-SW-16`), or belongs to an open intent (`REQ-SW-13`).
+  (`REQ-SW-16`), or belongs to an open intent (`REQ-SW-13`).
 - `INV-9` **(not built)** Every transaction mined from the relayer belongs to a recorded relay intent (`REQ-SW-18`).
 
 What this version does not protect, stated plainly:

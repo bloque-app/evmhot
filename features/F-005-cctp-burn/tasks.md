@@ -9,8 +9,15 @@
 - T-005-04 Source leg: the on-chain allowance check, approval and burn intents, the burn receipt check, and acceptance
   at the detection height.
   Store a route only when a sweep is actually planned, never for a deposit merely held under `others = "hold"`.
-  Call `abandon_cctp_part` when a part's deposit fails or its burn intent ends in review, so it stops counting as committed.
+  Call `abandon_cctp_part` when a part's deposit fails or its burn intent ends without a burn (a revert at or below
+  the detection height, never signed, or a final review that never showed a receipt), so it stops counting as
+  committed. A burn whose receipt is a success but fails the check is `landed` instead: committed, never abandoned
+  automatically (INV-5); only an operator's resolution, not built yet, may change it.
 - T-005-05 Parts in flight in what a deposit is owed, in the reservation and in `REQ-SW-3`; the `burned` state.
+  Until it is built, a deposit whose parts are all burned (or `landed`) stays `detected`, so it stays in the
+  sweeper's plan for its address: a whole-balance `others` sweep of the same token at that address is skipped,
+  and deposits waiting for a person (review or failed) on that pair are reserved at their whole amount. T-005-05
+  must release both.
 - T-005-06 Sender check: two endpoints, one stored verdict, 7702; `contract_sender` and `sender_unchecked`.
 - T-005-07 Attestation client: timing, 404 and empty answers, the 5-minute 429 pause, re-attestation.
 - T-005-08 Mint lookup and the coordinate between `MessageReceived` logs; batched relays by others.
@@ -22,3 +29,4 @@
   in `plan.md`.
 - T-005-12 Rollout gate: consumers confirm 1.1.0. Then a test deposit on Base in the test environment (the owner
   sends it), then production on the owner's yes.
+  No production configuration may carry a `cctp_burn` target until T-005-05 is merged.

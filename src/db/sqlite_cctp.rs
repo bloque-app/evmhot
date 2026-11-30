@@ -17,7 +17,8 @@ const PART_COLUMNS: &str =
     source_domain, destination_domain, attestation_url, min_finality_threshold, max_fee,
     burn_tx_hash, burn_block_number, burn_block_hash, burned_at,
     message, message_hash, nonce, expiration_block, attestation, reattestations,
-    mint_tx_hash, mint_block_number, mint_block_hash, mint_log_index, mint_amount";
+    mint_tx_hash, mint_block_number, mint_block_hash, mint_log_index, mint_amount,
+    burn_message";
 
 const RELAY_COLUMNS: &str =
     "id, chain, part_id, relayer, state, tx_hash, nonce, raw_tx, txs, passes, gone_block";
@@ -39,6 +40,7 @@ fn part_from_row(r: &Row<'_>) -> rusqlite::Result<CctpPart> {
             block_number: r.get::<_, i64>(19)? as u64,
             block_hash: r.get(20)?,
             accepted_at: r.get::<_, i64>(21)? as u64,
+            message: r.get::<_, Option<String>>(33)?.unwrap_or_default(),
         }),
         None => None,
     };
@@ -309,14 +311,36 @@ impl Db {
             let n = conn.execute(
                 "UPDATE cctp_parts
                  SET state = 'burned', burn_tx_hash = ?2, burn_block_number = ?3,
-                     burn_block_hash = ?4, burned_at = ?5
+                     burn_block_hash = ?4, burned_at = ?5, burn_message = ?6
                  WHERE id = ?1 AND state = 'burning'",
                 params![
                     id,
                     burn.tx_hash,
                     burn.block_number as i64,
                     burn.block_hash,
-                    burn.accepted_at as i64
+                    burn.accepted_at as i64,
+                    burn.message
+                ],
+            )?;
+            Ok(n == 1)
+        })
+    }
+
+    pub fn mark_cctp_part_landed(&self, id: i64, burn: &BurnRecord) -> Result<bool> {
+        let burn = burn.clone();
+        self.with_write(move |conn| {
+            let n = conn.execute(
+                "UPDATE cctp_parts
+                 SET state = 'landed', burn_tx_hash = ?2, burn_block_number = ?3,
+                     burn_block_hash = ?4, burned_at = ?5, burn_message = ?6
+                 WHERE id = ?1 AND state = 'burning'",
+                params![
+                    id,
+                    burn.tx_hash,
+                    burn.block_number as i64,
+                    burn.block_hash,
+                    burn.accepted_at as i64,
+                    burn.message
                 ],
             )?;
             Ok(n == 1)
@@ -490,5 +514,124 @@ impl Db {
         let rows = stmt.query_map(params![part_id], relay_from_row)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|e| anyhow!(e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+
+    const PART: &str = "INSERT INTO cctp_parts
+        (chain, deposit_key, part_index, amount, state, burn_intent_id, dest_head,
+         token_messenger, message_transmitter, destination, destination_token, mint_recipient,
+         source_domain, destination_domain, attestation_url, min_finality_threshold, max_fee,
+         burn_tx_hash, burn_block_number, burn_block_hash, burned_at)
+        VALUES ('base', ?3, 0, '5000000', ?1, ?2, 100, '0xm', '0xt', 'polygon', '0xdt',
+                '0xr', 6, 7, 'https://attestation.example.invalid', 2000, '0',
+                '0xburn', 41, '0xblock', 1700000000)";
+
+    fn intent(conn: &Connection, n: i64) -> i64 {
+        conn.execute(
+            "INSERT INTO sweep_intents
+             (chain, account_id, address, token_address, group_key, keys, part_index, amount,
+              target, state)
+             VALUES ('base', ?1, '0xa', '0xusdc', 'g', '[\"0xd:1\"]', 0, '5000000', '0xm',
+                     'succeeded')",
+            [format!("acct-{n}")],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    /// V7 rebuilds cctp_parts to widen its state CHECK with `landed` (INV-5) and
+    /// add `burn_message`: a V6 store's rows, references, indexes and trigger
+    /// come through unchanged.
+    #[test]
+    fn v7_keeps_v6_parts_and_admits_the_landed_state() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let migrations = crate::db::migrations();
+        migrations.to_version(&mut conn, 6).unwrap();
+        let i0 = intent(&conn, 0);
+        conn.execute(PART, rusqlite::params!["burned", i0, "0xd:1"])
+            .unwrap();
+        let part: i64 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO cctp_relay_intents (chain, part_id, relayer, state)
+             VALUES ('polygon', ?1, '0xrelayer', 'pending')",
+            [part],
+        )
+        .unwrap();
+        let i1 = intent(&conn, 1);
+        assert!(
+            conn.execute(PART, rusqlite::params!["landed", i1, "0xd:2"])
+                .is_err(),
+            "V6 has five states"
+        );
+
+        migrations.to_latest(&mut conn).unwrap();
+        let row: (i64, String, String, i64, Option<String>) = conn
+            .query_row(
+                "SELECT id, state, burn_tx_hash, burn_block_number, burn_message FROM cctp_parts",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (part, "burned".into(), "0xburn".into(), 41, None));
+        let relayed: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM cctp_relay_intents r JOIN cctp_parts p ON p.id = r.part_id",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(relayed, 1);
+        // The relay intent came through with its id, and its table's rules.
+        assert!(conn
+            .execute(
+                "UPDATE cctp_relay_intents SET part_id = part_id + 1 WHERE part_id = ?1",
+                [part]
+            )
+            .is_err());
+        assert!(
+            conn.execute(
+                "INSERT INTO cctp_relay_intents (chain, part_id, relayer, state)
+                 VALUES ('polygon', ?1, '0xrelayer', 'pending')",
+                [part],
+            )
+            .is_err(),
+            "one open relay intent per destination"
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO cctp_relay_intents (chain, part_id, relayer, state)
+                 VALUES ('othernet', 999, '0xrelayer', 'pending')",
+                [],
+            )
+            .is_err(),
+            "a relay intent's part exists"
+        );
+
+        // `landed` is admitted; nothing outside the six states is.
+        conn.execute(PART, rusqlite::params!["landed", i1, "0xd:3"])
+            .unwrap();
+        let i2 = intent(&conn, 2);
+        assert!(conn
+            .execute(PART, rusqlite::params!["lost", i2, "0xd:4"])
+            .is_err());
+        // The indexes and the trigger are back.
+        assert!(
+            conn.execute(PART, rusqlite::params!["burning", i0, "0xd:5"])
+                .is_err(),
+            "one part per burn intent"
+        );
+        assert!(conn
+            .execute("UPDATE cctp_parts SET amount = '1' WHERE id = ?1", [part])
+            .is_err());
+        let next: i64 = {
+            conn.execute(PART, rusqlite::params!["abandoned", i2, "0xd:6"])
+                .unwrap();
+            conn.last_insert_rowid()
+        };
+        assert!(next > part, "ids keep counting up");
     }
 }

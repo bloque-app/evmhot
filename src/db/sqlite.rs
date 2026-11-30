@@ -306,6 +306,7 @@ pub fn migrations() -> Migrations<'static> {
             "../../migrations/V5__sweep_intents_and_review.sql"
         )),
         M::up(include_str!("../../migrations/V6__cctp_burn.sql")),
+        M::up(include_str!("../../migrations/V7__cctp_burn_message.sql")),
     ])
 }
 

@@ -138,6 +138,11 @@ pub enum PartState {
     Minted,
     /// The burn never happened (its intent failed or was dropped unsigned).
     Abandoned,
+    /// The burn's receipt is a success that fails the burn check: its funds
+    /// left the address, but it is not an accepted burn. Committed, never
+    /// abandoned automatically; only an operator's resolution may change it
+    /// (INV-5).
+    Landed,
 }
 
 impl PartState {
@@ -148,6 +153,7 @@ impl PartState {
             PartState::Attested => "attested",
             PartState::Minted => "minted",
             PartState::Abandoned => "abandoned",
+            PartState::Landed => "landed",
         }
     }
 
@@ -158,6 +164,7 @@ impl PartState {
             "attested" => Ok(PartState::Attested),
             "minted" => Ok(PartState::Minted),
             "abandoned" => Ok(PartState::Abandoned),
+            "landed" => Ok(PartState::Landed),
             other => bail!("unknown part state {other:?}"),
         }
     }
@@ -209,6 +216,10 @@ pub struct BurnRecord {
     pub block_hash: String,
     /// Unix seconds when the burn was accepted (`cctp_unminted` counts from it).
     pub accepted_at: u64,
+    /// `0x` hex of the message the burn's `MessageSent` carried, as the source
+    /// network emitted it (nonce and finality executed still zero; the attested
+    /// message fills them in).
+    pub message: String,
 }
 
 /// The attested message. A re-attestation stores a new one for the same part.
@@ -301,4 +312,5 @@ pub(super) const RELAY_FINAL_STATES: &[&str] = &[
 
 /// Part states that count as committed: money may have left, or has left, the
 /// address.
-pub(super) const COMMITTING_PART_STATES: &str = "'burning', 'burned', 'attested', 'minted'";
+pub(super) const COMMITTING_PART_STATES: &str =
+    "'burning', 'burned', 'attested', 'minted', 'landed'";
