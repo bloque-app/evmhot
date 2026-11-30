@@ -2519,6 +2519,24 @@ mod f005 {
             .complete_erc20_sweep("base", std::slice::from_ref(&settlement))
             .is_err());
         assert!(db.mark_erc20_deposit_swept("base", &key).is_err());
+        assert!(db
+            .settle_sweep_intent(
+                "base",
+                i2,
+                &[],
+                &evmhot::db::SweepRecord {
+                    sweep_tx_hash: "0xnot".to_string(),
+                    sweep_block_number: 1,
+                    sweep_block_hash: "0xnotblock".to_string(),
+                    sweep_log_index: 0,
+                    sweep_amount: "1".to_string(),
+                    sweep_target: None,
+                },
+                std::slice::from_ref(&settlement),
+            )
+            .is_err());
+        // Nor does the old single-deposit failed marker fail it.
+        assert!(db.mark_erc20_deposit_failed("base", &key).is_err());
         assert_eq!((status(), rows()), ("burned".to_string(), 0));
 
         // One part minted, the other attested: still nothing.
@@ -2588,6 +2606,25 @@ mod f005 {
             .unwrap()
             .iter()
             .any(|d| d.deposit_key == key));
+
+        // The old markers still work on a deposit that is not burned.
+        let plain = usdc_deposit(db, "0xsettle-plain", 0);
+        db.mark_erc20_deposit_failed("base", &plain).unwrap();
+        assert_eq!(
+            db.get_erc20_deposit_status("base", &plain)
+                .unwrap()
+                .as_deref(),
+            Some("failed")
+        );
+        db.mark_erc20_deposit_swept("base", &plain).unwrap();
+        assert_eq!(
+            db.get_erc20_deposit_status("base", &plain)
+                .unwrap()
+                .as_deref(),
+            Some("swept")
+        );
+        // A missing deposit is no error, as before.
+        db.mark_erc20_deposit_failed("base", "0xnone:9").unwrap();
 
         // A landed part keeps a deposit from `burned`, so from `swept`.
         let key2 = usdc_deposit(db, "0xsettle-landed", 0);

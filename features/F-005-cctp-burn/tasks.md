@@ -73,6 +73,10 @@
   - [x] A `burned` deposit whose every part is minted moves to `swept`, in the same transaction as its
     `deposit_swept` outbox rows (registration and notify URL), its `sweeps[]` built from the minted parts (moved
     here from T-005-08).
+  - [x] PR #35 review: a deposit is settled only when its mints add up to its amount (`max_fee` 0 is the only
+    case built); that hold, a recorded sweep beside minted parts and a target no longer `cctp_burn` are logged
+    as errors at most hourly per deposit, and the deposit stays `burned`. The store's old swept and single
+    failed markers carry `status <> 'burned'` in their `UPDATE`, and error when that matched an existing row.
 - T-005-11 `cctp_unminted`, then a read-only fork test against the deployed contracts; settle the unverified points
   in `plan.md`.
   - [ ] `cctp_unminted` also covers a part whose nonce is used on the destination but whose mint never passes the

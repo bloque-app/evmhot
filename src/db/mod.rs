@@ -490,6 +490,8 @@ impl Db {
         }
     }
 
+    /// Refuses a `burned` deposit (an error; nothing is written): only its
+    /// mints settle it (`settle_minted_cctp_deposit`).
     pub fn mark_erc20_deposit_swept(&self, chain: &str, local_key: &str) -> Result<()> {
         match self.inner.as_ref() {
             DbInner::Sqlite(s) => s.mark_erc20_deposit_swept(chain, local_key),
@@ -555,6 +557,8 @@ impl Db {
         }
     }
 
+    /// Refuses a `burned` deposit (an error; nothing is written): only its
+    /// mints settle it (`settle_minted_cctp_deposit`).
     pub fn mark_erc20_deposit_failed(&self, chain: &str, local_key: &str) -> Result<()> {
         match self.inner.as_ref() {
             DbInner::Sqlite(s) => s.mark_erc20_deposit_failed(chain, local_key),

@@ -8,7 +8,11 @@
 //! notify URL when it has one (`REQ-WH-7`, `REQ-WH-10`). The store checks the
 //! parts again in that transaction ([`crate::db::Db::settle_minted_cctp_deposit`]),
 //! so a deposit is settled once, and a `landed` part (or any part still in
-//! flight) blocks it. Nothing else settles a `burned` deposit: the transfer
+//! flight) blocks it. Before that, the mints must add up to the deposit's
+//! amount (a zero maximum fee is the only case built), the deposit must have
+//! no recorded sweep, and its token's target must still be `cctp_burn`; a
+//! deposit held back for any of these stays `burned` and is logged as an
+//! error at most hourly. Nothing else settles a `burned` deposit: the transfer
 //! paths of the store refuse one.
 //!
 //! **The body.** The top-level fields describe the deposit on its own network
@@ -28,8 +32,30 @@
 use super::{Sweeper, NOTIFY_EVENT_KEY};
 use crate::config::TargetKind;
 use crate::db::{CctpPart, Erc20Deposit, Erc20Settlement, OutboxEntry, PartState};
+use alloy::primitives::U256;
 use anyhow::{anyhow, Result};
+use std::str::FromStr;
+use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
+
+/// A held-back settlement is logged at most this often per deposit and reason.
+const HOLD_LOG_EVERY: Duration = Duration::from_secs(60 * 60);
+const HOLD_SWEEPS: &str = "recorded_sweeps";
+const HOLD_SUM: &str = "minted_total";
+const HOLD_TARGET: &str = "target_kind";
+
+/// What the minted parts minted, in all.
+fn minted_total(parts: &[CctpPart]) -> Result<U256> {
+    let mut total = U256::ZERO;
+    for part in parts {
+        let mint = part
+            .mint
+            .as_ref()
+            .ok_or_else(|| anyhow!("part {} has no mint recorded", part.part_index))?;
+        total += U256::from_str(&mint.amount)?;
+    }
+    Ok(total)
+}
 
 impl Sweeper {
     /// One pass: settles every `burned` deposit whose parts are all minted.
@@ -77,22 +103,45 @@ impl Sweeper {
         }
         if !sweeps.is_empty() {
             // `remaining_owed` refuses this mix too: the amount would be paid twice.
-            return Err(anyhow!(
-                "burned deposit has {} recorded sweep(s) beside its minted parts; an operator looks at it",
-                sweeps.len()
-            ));
+            if self.hold_logged_now(&deposit.key, HOLD_SWEEPS) {
+                error!(
+                    "[{}] burned deposit {} has {} recorded sweep(s) beside its minted parts; not settled, an operator looks at it",
+                    self.chain.name,
+                    deposit.key,
+                    sweeps.len()
+                );
+            }
+            return Ok(false);
         }
         minted.sort_by_key(|p| p.part_index);
+
+        // The mints must add up to what the deposit is owed: each part's mint
+        // is its burn less the fee executed (`REQ-SW-18`), and only a zero
+        // maximum fee is built (`REQ-SW-6`), so the minted total is the
+        // deposit's amount. Anything else is not reported as its sweep.
+        let minted_total = minted_total(&minted)?;
+        let owed = U256::from_str(&deposit.amount)?;
+        if minted_total != owed {
+            if self.hold_logged_now(&deposit.key, HOLD_SUM) {
+                error!(
+                    "[{}] burned deposit {} has mints adding up to {minted_total}, not its amount {owed}; not settled, an operator looks at it",
+                    self.chain.name, deposit.key
+                );
+            }
+            return Ok(false);
+        }
 
         // The notify URL is the deposit's `cctp_burn` target's. A burned
         // deposit's target can't be dropped or changed in kind (REQ-SW-19, at
         // load), so anything else is not guessed at.
         let target = self.chain.target_for_token(&deposit.token_address);
         if target.kind != TargetKind::CctpBurn {
-            error!(
-                "[{}] burned deposit {} has token {} whose target is no longer cctp_burn; not settled",
-                self.chain.name, deposit.key, deposit.token_address
-            );
+            if self.hold_logged_now(&deposit.key, HOLD_TARGET) {
+                error!(
+                    "[{}] burned deposit {} has token {} whose target is no longer cctp_burn; not settled",
+                    self.chain.name, deposit.key, deposit.token_address
+                );
+            }
             return Ok(false);
         }
 
@@ -147,6 +196,10 @@ impl Sweeper {
             );
             return Ok(false);
         };
+        self.settle_holds
+            .lock()
+            .unwrap()
+            .retain(|(key, _), _| key != &deposit.key);
         info!(
             "[{}] deposit {} is swept by its {} mint(s) on {}; deposit_swept 1.1.0 queued ({} row(s))",
             self.chain.name, deposit.key, count, minted[0].params.destination, enqueued
@@ -155,6 +208,26 @@ impl Sweeper {
             self.deliverer.notify_worker();
         }
         Ok(true)
+    }
+
+    /// Whether to log, now, why a deposit is held back: the first time, then
+    /// at most every [`HOLD_LOG_EVERY`] per deposit and reason.
+    fn hold_logged_now(&self, key: &str, reason: &'static str) -> bool {
+        let now = Instant::now();
+        let mut holds = self.settle_holds.lock().unwrap();
+        match holds.get(&(key.to_string(), reason)) {
+            Some(last) if now.duration_since(*last) < HOLD_LOG_EVERY => false,
+            _ => {
+                holds.insert((key.to_string(), reason), now);
+                true
+            }
+        }
+    }
+
+    /// Test-only: forget when the holds were logged, as if an hour had passed.
+    #[cfg(test)]
+    pub(crate) fn forget_settle_holds_for_tests(&self) {
+        self.settle_holds.lock().unwrap().clear();
     }
 
     /// `deposit_swept` 1.1.0 for a `cctp_burn` deposit (`REQ-WH-12`): `parts`

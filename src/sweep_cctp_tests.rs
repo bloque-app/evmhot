@@ -3905,6 +3905,192 @@ async fn req_wh_5_a_failed_cctp_deposit_swept_is_retried() {
     );
 }
 
+impl World {
+    /// A detected `user_1` deposit of `amount` routed to the `cctp_burn` target,
+    /// with one part per entry of `mints`, each of `amount / mints.len()`, burned,
+    /// attested and minted for that entry's amount, written straight to the
+    /// store; then `burned`. For the settlement's own checks.
+    fn burned_by_store(&self, n: u64, amount: u128, mints: &[u128]) -> String {
+        let key = self.deposit("user_1", n, amount);
+        let token = self.token().to_string();
+        self.db
+            .fix_deposit_route(
+                CHAIN,
+                &key,
+                &token,
+                &crate::db::DepositRoute::cctp_burn("{}"),
+            )
+            .unwrap();
+        let dst = self.dst.lock().unwrap().dep.clone();
+        let params = crate::db::CctpParams {
+            token_messenger: self.messenger().to_string(),
+            message_transmitter: dst.transmitter.to_string(),
+            destination: "polygon".into(),
+            destination_token: dst.token.to_string(),
+            mint_recipient: self.recipient.to_string(),
+            source_domain: 6,
+            destination_domain: 7,
+            attestation_url: "https://attestation.example.invalid".into(),
+            min_finality_threshold: 2000,
+            max_fee: "0".into(),
+        };
+        let part_amount = (amount / mints.len() as u128).to_string();
+        for (i, minted) in mints.iter().enumerate() {
+            let i = i as u64;
+            let tag = n * 0x100 + i;
+            let intent = self
+                .db
+                .create_sweep_intent(&crate::db::NewSweepIntent {
+                    chain: CHAIN.into(),
+                    account_id: "user_1".into(),
+                    address: self.client.to_string(),
+                    token_address: token.clone(),
+                    group_key: format!("store-{n}-{i}"),
+                    keys: vec![key.clone()],
+                    part_index: i,
+                    amount: part_amount.clone(),
+                    target: self.minter().to_string(),
+                })
+                .unwrap();
+            self.db.finish_sweep_intent(intent, "succeeded").unwrap();
+            let id = self
+                .db
+                .create_cctp_part(&crate::db::NewCctpPart {
+                    chain: CHAIN.into(),
+                    deposit_key: key.clone(),
+                    part_index: i,
+                    amount: part_amount.clone(),
+                    burn_intent_id: intent,
+                    dest_head: 0,
+                    params: params.clone(),
+                })
+                .unwrap();
+            assert!(self
+                .db
+                .mark_cctp_part_burned(
+                    id,
+                    &crate::db::BurnRecord {
+                        tx_hash: hash32(0xe000 + tag),
+                        block_number: 1,
+                        block_hash: hash32(0xe100 + tag),
+                        accepted_at: T0,
+                        message: "0x".into(),
+                    },
+                )
+                .unwrap());
+            assert!(self
+                .db
+                .record_cctp_attestation(
+                    id,
+                    &crate::db::AttestationRecord {
+                        message: "0x01".into(),
+                        message_hash: hash32(0xe200 + tag),
+                        nonce: hash32(0xe300 + tag),
+                        expiration_block: 0,
+                        attestation: "0x02".into(),
+                    },
+                )
+                .unwrap());
+            assert!(self
+                .db
+                .record_cctp_mint(
+                    id,
+                    &crate::db::MintRecord {
+                        tx_hash: hash32(0xe400 + tag),
+                        block_number: 9 + i,
+                        block_hash: hash32(0xe500 + tag),
+                        log_index: i,
+                        amount: minted.to_string(),
+                    },
+                )
+                .unwrap());
+        }
+        assert!(self.db.mark_erc20_deposit_burned(CHAIN, &key).unwrap());
+        key
+    }
+}
+
+fn capture_logs() -> (LogBuf, tracing::subscriber::DefaultGuard) {
+    let log = LogBuf::default();
+    let guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    (log, guard)
+}
+
+/// REQ-WH-12, REQ-SW-18: the mints must add up to the deposit's amount (a zero
+/// maximum fee is the only case built). A deposit whose mints fall short stays
+/// `burned` with nothing queued, and that is logged as an error at most hourly;
+/// one whose mints add up is swept.
+#[tokio::test]
+async fn req_wh_12_mints_that_do_not_add_up_to_the_deposit_are_not_reported() {
+    let (log, _guard) = capture_logs();
+    let w = World::new().await;
+    let short = w.burned_by_store(1, 15 * USDC, &[15 * USDC / 2, 15 * USDC / 2 - 1]);
+    let whole = w.burned_by_store(2, 15 * USDC, &[15 * USDC / 2, 15 * USDC / 2]);
+    let sweeper = w.burner();
+    let logged = || log.text().matches("not its amount").count();
+    for _ in 0..3 {
+        w.pass(&sweeper).await;
+    }
+    assert_eq!(w.status(&short), "burned");
+    assert!(!w.swept_webhook(&short));
+    assert_eq!(logged(), 1, "once, not every pass");
+    assert!(log.text().contains(&format!(
+        "adding up to {}, not its amount {}",
+        15 * USDC - 1,
+        15 * USDC
+    )));
+    // An hour on, it is logged again; it is still not settled.
+    sweeper.forget_settle_holds_for_tests();
+    w.pass(&sweeper).await;
+    assert_eq!(logged(), 2);
+    assert_eq!(w.status(&short), "burned");
+    // The deposit whose mints add up is swept beside it.
+    assert_eq!(w.status(&whole), "swept");
+    let body = w.swept_body(&whole);
+    assert_eq!(body["sweeps"].as_array().unwrap().len(), 2);
+}
+
+/// The settlement's other holds are logged at most hourly per deposit, not
+/// every pass: a recorded sweep beside minted parts, and a token whose target
+/// is no longer `cctp_burn`. Neither deposit is settled.
+#[tokio::test]
+async fn req_wh_12_held_back_settlements_are_logged_at_most_hourly() {
+    let (log, _guard) = capture_logs();
+    let w = World::new().await;
+    let beside = w.burned_by_store(1, 10 * USDC, &[10 * USDC]);
+    record_test_sweep(&w, &beside, 10 * USDC);
+    let sweeper = w.burner();
+    let sweeps_logged = || log.text().matches("beside its minted parts").count();
+    for _ in 0..3 {
+        w.pass(&sweeper).await;
+    }
+    assert_eq!(sweeps_logged(), 1);
+    assert_eq!(w.status(&beside), "burned");
+    assert!(!w.swept_webhook(&beside));
+
+    // The same store under a configuration whose token is no longer cctp_burn
+    // (the load-time check refuses this; the settlement does not guess).
+    let other = w.burned_by_store(2, 10 * USDC, &[10 * USDC]);
+    let mut plain = w.config("\"hold\"");
+    plain.token_targets.clear();
+    let unrouted = w.sweeper(plain);
+    let target_logged = || log.text().matches("no longer cctp_burn").count();
+    for _ in 0..3 {
+        w.pass(&unrouted).await;
+    }
+    assert_eq!(target_logged(), 1);
+    assert_eq!(w.status(&other), "burned");
+    assert!(!w.swept_webhook(&other));
+    unrouted.forget_settle_holds_for_tests();
+    w.pass(&unrouted).await;
+    assert_eq!(target_logged(), 2);
+}
+
 /// F-005 T-005-09: the relayer, on the destination.
 #[path = "sweep_relay_tests.rs"]
 mod relay;

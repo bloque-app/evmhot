@@ -669,24 +669,31 @@ fn atomically<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) ->
 }
 
 /// A `burned` deposit (amendment 0008 A2) is settled only by its mints, with
-/// its `deposit_swept` 1.1.0 (`settle_minted_cctp_deposit`, `REQ-WH-12`): a
-/// transfer path that would mark it swept, and queue a 1.0.0 body for it, is
-/// refused, and its transaction rolled back.
+/// its `deposit_swept` 1.1.0 (`settle_minted_cctp_deposit`, `REQ-WH-12`), and
+/// never failed by a transfer path. Those paths' `UPDATE`s carry
+/// `status <> 'burned'`, so the refusal is the statement's own; when it
+/// matched no row (`changed` is 0) and the deposit exists, it was burned, and
+/// this errors so the caller's transaction (and any outbox row) rolls back.
 fn refuse_burned_deposit(
     conn: &Connection,
     chain: &str,
     tx_hash: &str,
     log_index: i64,
+    changed: usize,
 ) -> Result<()> {
-    let status: Option<String> = conn
+    if changed > 0 {
+        return Ok(());
+    }
+    let exists = conn
         .query_row(
-            "SELECT status FROM erc20_deposits
+            "SELECT 1 FROM erc20_deposits
              WHERE chain = ?1 AND tx_hash = ?2 AND log_index = ?3",
             params![chain, tx_hash, log_index],
-            |r| r.get(0),
+            |_| Ok(()),
         )
-        .optional()?;
-    if status.as_deref() == Some("burned") {
+        .optional()?
+        .is_some();
+    if exists {
         return Err(anyhow!(
             "deposit {tx_hash}:{log_index} on {chain} is burned: only its mints settle it"
         ));
@@ -1248,12 +1255,13 @@ impl Db {
         let (tx_hash, log_index) = parse_local_key(local_key)?;
         let chain = chain.to_string();
         self.with_write(move |conn| {
-            refuse_burned_deposit(conn, &chain, &tx_hash, log_index)?;
-            conn.execute(
+            let n = conn.execute(
                 "UPDATE erc20_deposits SET status = 'swept'
-                 WHERE chain = ?1 AND tx_hash = ?2 AND log_index = ?3",
+                 WHERE chain = ?1 AND tx_hash = ?2 AND log_index = ?3
+                   AND status <> 'burned'",
                 params![chain, tx_hash, log_index],
             )?;
+            refuse_burned_deposit(conn, &chain, &tx_hash, log_index, n)?;
             Ok(())
         })
     }
@@ -1394,11 +1402,13 @@ impl Db {
         let (tx_hash, log_index) = parse_local_key(local_key)?;
         let chain = chain.to_string();
         self.with_write(move |conn| {
-            conn.execute(
+            let n = conn.execute(
                 "UPDATE erc20_deposits SET status = 'failed'
-                 WHERE chain = ?1 AND tx_hash = ?2 AND log_index = ?3",
+                 WHERE chain = ?1 AND tx_hash = ?2 AND log_index = ?3
+                   AND status <> 'burned'",
                 params![chain, tx_hash, log_index],
             )?;
+            refuse_burned_deposit(conn, &chain, &tx_hash, log_index, n)?;
             Ok(())
         })
     }
@@ -1688,12 +1698,13 @@ impl Db {
                 let mut enqueued = 0;
                 for settlement in &settlements {
                     let (tx_hash, log_index) = parse_local_key(&settlement.key)?;
-                    refuse_burned_deposit(conn, &chain, &tx_hash, log_index)?;
-                    conn.execute(
+                    let n = conn.execute(
                         "UPDATE erc20_deposits SET status = 'swept'
-                         WHERE chain = ?1 AND tx_hash = ?2 AND log_index = ?3",
+                         WHERE chain = ?1 AND tx_hash = ?2 AND log_index = ?3
+                           AND status <> 'burned'",
                         params![chain, tx_hash, log_index],
                     )?;
+                    refuse_burned_deposit(conn, &chain, &tx_hash, log_index, n)?;
                     if let Some(entry) = &settlement.outbox {
                         if upsert_outbox(conn, entry)? {
                             enqueued += 1;
@@ -2266,12 +2277,13 @@ impl Db {
                 let mut enqueued = 0;
                 for settlement in &settlements {
                     let (tx_hash, log_index) = parse_local_key(&settlement.key)?;
-                    refuse_burned_deposit(conn, &chain, &tx_hash, log_index)?;
-                    conn.execute(
+                    let n = conn.execute(
                         "UPDATE erc20_deposits SET status = 'swept'
-                         WHERE chain = ?1 AND tx_hash = ?2 AND log_index = ?3",
+                         WHERE chain = ?1 AND tx_hash = ?2 AND log_index = ?3
+                           AND status <> 'burned'",
                         params![chain, tx_hash, log_index],
                     )?;
+                    refuse_burned_deposit(conn, &chain, &tx_hash, log_index, n)?;
                     if let Some(entry) = &settlement.outbox {
                         if upsert_outbox(conn, entry)? {
                             enqueued += 1;

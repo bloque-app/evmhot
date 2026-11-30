@@ -85,6 +85,9 @@ pub struct Sweeper {
     relayer: Option<relay_leg::Relayer>,
     /// Each part's relay reverts and backoff (`REQ-SW-18`). In memory.
     relay_memory: std::sync::Mutex<relay_leg::RelayMemory>,
+    /// When a `burned` deposit's settlement last logged why it was held back,
+    /// by deposit and reason (`sweeper_swept.rs`): at most hourly. In memory.
+    settle_holds: std::sync::Mutex<HashMap<(String, &'static str), std::time::Instant>>,
     /// Test-only: the `eth_getCode` reads of the sender check made so far.
     #[cfg(test)]
     code_reads: std::sync::atomic::AtomicU64,
@@ -205,6 +208,7 @@ impl Sweeper {
             mint_lookup: std::sync::Mutex::new(mint_leg::MintLookup::default()),
             relayer: None,
             relay_memory: std::sync::Mutex::new(relay_leg::RelayMemory::default()),
+            settle_holds: std::sync::Mutex::new(HashMap::new()),
             #[cfg(test)]
             code_reads: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
