@@ -299,6 +299,25 @@ impl PostgresBackend {
         Ok(n == 1)
     }
 
+    pub fn mark_cctp_part_landed(&self, id: i64, burn: &BurnRecord) -> Result<bool> {
+        let mut guard = self.conn()?;
+        let n = guard.client().execute(
+            "UPDATE cctp_parts
+             SET state = 'landed', burn_tx_hash = $2, burn_block_number = $3,
+                 burn_block_hash = $4, burned_at = $5, burn_message = $6
+             WHERE id = $1 AND state = 'burning'",
+            &[
+                &id,
+                &burn.tx_hash,
+                &(burn.block_number as i64),
+                &burn.block_hash,
+                &(burn.accepted_at as i64),
+                &burn.message,
+            ],
+        )?;
+        Ok(n == 1)
+    }
+
     pub fn abandon_cctp_part(&self, id: i64) -> Result<bool> {
         let mut guard = self.conn()?;
         let n = guard.client().execute(

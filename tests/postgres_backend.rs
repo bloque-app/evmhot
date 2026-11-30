@@ -2099,6 +2099,33 @@ mod f005 {
         let ib = burn_intent(db, &key2, 0, 14);
         db.create_cctp_part(&new_part(&key2, 0, ib)).unwrap();
         assert_eq!(db.committed_cctp_deposits(None, None).unwrap().len(), 1);
+
+        // INV-5: a burn that landed but failed its check is `landed`: committed,
+        // never abandoned or accepted by the automatic paths, and its route is fixed.
+        let key3 = usdc_deposit(db, "0xlanded", 2);
+        db.fix_deposit_route("base", &key3, BASE_USDC, &reserve)
+            .unwrap();
+        let il = burn_intent(db, &key3, 0, 15);
+        let pl = db.create_cctp_part(&new_part(&key3, 0, il)).unwrap();
+        let landed = BurnRecord {
+            message: String::new(),
+            ..burn()
+        };
+        assert!(db.mark_cctp_part_landed(pl, &landed).unwrap());
+        assert!(!db.mark_cctp_part_landed(pl, &landed).unwrap(), "once");
+        assert!(!db.abandon_cctp_part(pl).unwrap());
+        assert!(!db.mark_cctp_part_burned(pl, &burn()).unwrap());
+        let part = db.get_cctp_part(pl).unwrap().unwrap();
+        assert_eq!((part.state, part.burn), (PartState::Landed, Some(landed)));
+        assert!(!part.state.in_flight());
+        assert!(db.cctp_deposit_committed("base", &key3).unwrap());
+        assert_eq!(
+            db.fix_deposit_route("base", &key3, BASE_USDC, &DepositRoute::others())
+                .unwrap()
+                .change,
+            RouteChange::Kept
+        );
+        assert_eq!(db.committed_cctp_deposits(None, None).unwrap().len(), 2);
     }
 
     /// REQ-SW-18: relay intents never change their part; one open per destination.
@@ -2558,6 +2585,74 @@ fn postgres_f005_bootstrap_twice_over_an_existing_v6_schema() {
         .unwrap()
         .get(0);
     assert_eq!(n, 2);
+}
+
+/// V7 (F-005 T-005-04, INV-5): a store whose cctp_parts still has V6's five-state CHECK
+/// (and no `burn_message`) is widened to admit `landed` on the next start, keeping its
+/// rows; a later start changes nothing.
+#[test]
+fn postgres_f005_v7_widens_a_v6_state_check_once() {
+    if !docker_available() {
+        eprintln!("skipping postgres_f005_v7_widens_a_v6_state_check_once: no Docker");
+        return;
+    }
+    let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let (_container, url) = start_postgres();
+    ensure_schema(&url).unwrap();
+    let mut client = raw_pg_client(&url);
+    // Back to V6's shape, with a part in it.
+    client
+        .batch_execute(
+            "ALTER TABLE cctp_parts DROP CONSTRAINT cctp_parts_state_check;
+             ALTER TABLE cctp_parts ADD CONSTRAINT cctp_parts_state_check
+               CHECK (state IN ('burning', 'burned', 'attested', 'minted', 'abandoned'));
+             ALTER TABLE cctp_parts DROP COLUMN burn_message;
+             INSERT INTO sweep_intents (chain, account_id, address, token_address, group_key,
+               keys, part_index, amount, target, state)
+             VALUES ('base', 'acct', '0xa', '0xusdc', 'g', '[]', 0, '1', '0xm', 'succeeded');
+             INSERT INTO cctp_parts (chain, deposit_key, part_index, amount, state,
+               burn_intent_id, dest_head, token_messenger, message_transmitter, destination,
+               destination_token, mint_recipient, source_domain, destination_domain,
+               attestation_url, min_finality_threshold, max_fee)
+             SELECT 'base', '0xd:1', 0, '1', 'burned', id, 100, '0xm', '0xt', 'polygon', '0xdt',
+               '0xr', 6, 7, 'https://attestation.example.invalid', 2000, '0'
+             FROM sweep_intents;",
+        )
+        .unwrap();
+    let landed = "UPDATE cctp_parts SET state = 'landed' WHERE deposit_key = '0xd:1'";
+    assert!(client.batch_execute(landed).is_err(), "V6 has five states");
+
+    ensure_schema(&url).unwrap();
+    let def = |client: &mut postgres::Client| -> (u32, String) {
+        let row = client
+            .query_one(
+                "SELECT oid, pg_get_constraintdef(oid) FROM pg_constraint
+                 WHERE conrelid = 'cctp_parts'::regclass AND conname = 'cctp_parts_state_check'",
+                &[],
+            )
+            .unwrap();
+        (row.get(0), row.get(1))
+    };
+    let (oid, text) = def(&mut client);
+    assert!(text.contains("landed"), "{text}");
+    client.batch_execute(landed).unwrap();
+    assert!(client
+        .batch_execute("UPDATE cctp_parts SET state = 'lost'")
+        .is_err());
+    let n: i64 = client
+        .query_one(
+            "SELECT COUNT(*) FROM cctp_parts WHERE burn_message IS NULL",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(n, 1);
+    ensure_schema(&url).unwrap();
+    assert_eq!(
+        def(&mut client).0,
+        oid,
+        "a later start leaves the CHECK alone"
+    );
 }
 
 #[test]

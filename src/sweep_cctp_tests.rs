@@ -488,46 +488,105 @@ async fn req_sw_16_a_split_deposit_is_burned_in_parts() {
 
 // ------------------------------------------------------------ the receipt check
 
-/// REQ-SW-16, REQ-SW-14: a burn whose receipt lacks the `Transfer` to the minter
-/// goes to `sweep_review`, its part is abandoned, and an operator retry is
+impl World {
+    /// A burn of the whole deposit that lands, but whose receipt lacks the
+    /// `Transfer` to the minter, run to its verdict. Returns the burn's hash.
+    async fn land_a_failing_burn(&self, sweeper: &Sweeper) -> B256 {
+        let (messenger, token, minter) = (self.messenger(), self.token(), self.minter());
+        self.src
+            .lock()
+            .unwrap()
+            .set_allowance(self.client, messenger, U256::MAX);
+        self.pass(sweeper).await;
+        let burn_tx = self.open_tx("user_1");
+        self.mine();
+        assert!(self.src.lock().unwrap().tamper_logs(burn_tx, |logs| {
+            logs.retain(|l| {
+                !(l.address == token
+                    && l.decode::<IErc20::Transfer>()
+                        .is_some_and(|t| t.to == minter))
+            })
+        }));
+        self.bury();
+        self.pass(sweeper).await;
+        burn_tx
+    }
+}
+
+/// REQ-SW-16, REQ-SW-14, INV-5: a burn whose receipt is a success but lacks the
+/// `Transfer` to the minter goes to `sweep_review`. Its funds left the address,
+/// so its part is `landed`: committed, counted as paid (the deposit owes 0),
+/// never abandoned, and the stored route does not yield. An operator retry is
 /// refused while the burn's receipt shows it landed.
 #[tokio::test]
-async fn req_sw_16_a_burn_failing_its_check_goes_to_review_and_its_part_is_abandoned() {
+async fn inv_5_a_burn_failing_its_check_is_landed_and_the_deposit_owes_nothing() {
     let w = World::new().await;
     let key = w.deposit("user_1", 1, 5 * USDC);
-    let (messenger, token, minter) = (w.messenger(), w.token(), w.minter());
-    w.src
-        .lock()
-        .unwrap()
-        .set_allowance(w.client, messenger, U256::MAX);
     let sweeper = w.burner();
-    w.pass(&sweeper).await;
-    let burn_tx = w.open_tx("user_1");
-    w.mine();
-    assert!(w.src.lock().unwrap().tamper_logs(burn_tx, |logs| {
-        logs.retain(|l| {
-            !(l.address == token
-                && l.decode::<IErc20::Transfer>()
-                    .is_some_and(|t| t.to == minter))
-        })
-    }));
-    w.bury();
-    w.pass(&sweeper).await;
+    let burn_tx = w.land_a_failing_burn(&sweeper).await;
     assert_eq!(
         w.db.get_review_kind(CHAIN, &key).unwrap().as_deref(),
         Some("sweep_review")
     );
-    assert_eq!(w.parts(&key)[0].state, PartState::Abandoned);
     assert_eq!(w.intents_in("review").len(), 1);
-    assert!(!w.db.cctp_deposit_committed(CHAIN, &key).unwrap());
+    let parts = w.parts(&key);
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].state, PartState::Landed);
+    assert_eq!(
+        parts[0].burn.as_ref().unwrap().tx_hash,
+        burn_tx.to_string(),
+        "the part names the burn that landed"
+    );
+    // Committed: its amount is the deposit's, so nothing is left owed.
+    assert!(w.db.cctp_deposit_committed(CHAIN, &key).unwrap());
+    let paid: u128 = parts
+        .iter()
+        .map(|p| p.amount.parse::<u128>().unwrap())
+        .sum();
+    assert_eq!(paid, 5 * USDC);
+    // The stored cctp_burn route does not yield, even to a registration that
+    // would route elsewhere now.
+    let target = w
+        .config("\"hold\"")
+        .target_for_token(&w.token().to_string());
+    let (route, _) =
+        crate::cctp_routes::release_deposit_target(&w.db, CHAIN, &key, &target, STRANGER).unwrap();
+    assert_eq!(route, Some(Route::CctpBurn));
+    // The healer never abandons it.
+    w.pass(&sweeper).await;
+    assert_eq!(w.parts(&key)[0].state, PartState::Landed);
     let gate = sweeper
         .settle_landed_before_retry(std::slice::from_ref(&key), false)
         .await
         .unwrap();
     assert!(matches!(gate, RetryGate::Refused(_)), "{gate:?}");
-    // In review: nothing more is sent.
-    w.pass(&sweeper).await;
     assert_eq!(w.nonce(w.client), 1);
+}
+
+/// INV-5: a deposit whose burn landed is not burned again when it goes back to
+/// `detected` by any path (here a direct store write, past the retry gate),
+/// even with the token at its address again.
+#[tokio::test]
+async fn inv_5_a_landed_deposit_flipped_to_detected_is_not_burned_again() {
+    let w = World::new().await;
+    let key = w.deposit("user_1", 1, 5 * USDC);
+    let sweeper = w.burner();
+    w.land_a_failing_burn(&sweeper).await;
+    w.db.release_review_deposits_for_keys(CHAIN, std::slice::from_ref(&key), false)
+        .unwrap();
+    assert_eq!(w.detected(), vec![key.clone()]);
+    // Enough at the address for the whole amount: only what is owed stops it.
+    w.src.lock().unwrap().fund_token(w.client, 5 * USDC);
+    for _ in 0..4 {
+        w.pass(&sweeper).await;
+        w.mine();
+        w.bury();
+    }
+    assert_eq!(w.nonce(w.client), 1, "no second burn");
+    assert_eq!(w.parts(&key).len(), 1);
+    assert_eq!(w.parts(&key)[0].state, PartState::Landed);
+    assert_eq!(w.db.get_review_kind(CHAIN, &key).unwrap(), None);
+    assert!(!w.swept_webhook(&key));
 }
 
 /// REQ-SW-16: the check itself, field by field, over a real burn's receipt.
@@ -1151,4 +1210,149 @@ async fn req_sw_16_a_failed_deposit_abandons_a_part_left_burning_by_a_crash() {
         w.db.get_cctp_part(stale).unwrap().unwrap().state,
         PartState::Abandoned
     );
+}
+
+// ------------------------------------------------------------ crash windows
+
+/// REQ-SW-13, REQ-SW-16: a reverted burn's part is abandoned before its intent
+/// ends; a process that stops between the two writes finds the intent open,
+/// applies the same receipt again, and goes on.
+#[tokio::test]
+async fn req_sw_16_a_stop_after_abandoning_a_reverted_burn_is_applied_again() {
+    let w = World::new().await;
+    let key = w.deposit("user_1", 1, 5 * USDC);
+    let messenger = w.messenger();
+    w.src
+        .lock()
+        .unwrap()
+        .set_allowance(w.client, messenger, U256::MAX);
+    let sweeper = w.burner();
+    w.pass(&sweeper).await;
+    w.src.lock().unwrap().burn_reverts = true;
+    w.mine();
+    w.bury();
+    w.src.lock().unwrap().burn_reverts = false;
+    sweeper.set_crash(Some(crate::sweeper::CrashPoint::PartAbandonedIntentOpen));
+    assert!(sweeper.process_deposits_once().await.is_err());
+    assert_eq!(w.parts(&key)[0].state, PartState::Abandoned);
+    assert!(
+        w.open_intent("user_1").is_some(),
+        "the intent is still open"
+    );
+
+    w.pass(&sweeper).await;
+    assert_eq!(w.intents_in("failed").len(), 1);
+    assert_eq!(w.db.get_sweep_failure_count(CHAIN, &key).unwrap(), 1);
+    let parts = w.parts(&key);
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[1].state, PartState::Burning, "burned again");
+    w.mine();
+    w.bury();
+    w.pass(&sweeper).await;
+    assert_eq!(w.parts(&key)[1].state, PartState::Burned);
+}
+
+/// A part left `burning` under an intent that already ended without a burn
+/// (the other order of the two writes, as an older process could leave it) is
+/// healed on the next pass: abandoned, and the deposit burned again, instead
+/// of the deposit going idle with nothing owed.
+#[tokio::test]
+async fn req_sw_16_a_part_left_burning_under_an_ended_intent_is_healed_next_pass() {
+    let w = World::new().await;
+    let key = w.deposit("user_1", 1, 5 * USDC);
+    let messenger = w.messenger();
+    w.src
+        .lock()
+        .unwrap()
+        .set_allowance(w.client, messenger, U256::MAX);
+    let sweeper = w.burner();
+    w.pass(&sweeper).await;
+    let intent = w.open_intent("user_1").unwrap();
+    w.src.lock().unwrap().burn_reverts = true;
+    w.mine();
+    w.bury();
+    w.src.lock().unwrap().burn_reverts = false;
+    // The intent ended (failed), and the process stopped before the part moved.
+    w.db.finish_sweep_intent(intent.id, "failed").unwrap();
+    assert_eq!(w.parts(&key)[0].state, PartState::Burning);
+
+    w.pass(&sweeper).await;
+    let parts = w.parts(&key);
+    assert_eq!(parts[0].state, PartState::Abandoned);
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[1].state, PartState::Burning);
+    w.mine();
+    w.bury();
+    w.pass(&sweeper).await;
+    assert_eq!(w.parts(&key)[1].state, PartState::Burned);
+    assert_eq!(w.nonce(w.client), 2);
+}
+
+// ------------------------------------------------------------ the retry gate
+
+/// REQ-SW-16: an operator retry is refused while a burn's receipt is above the
+/// detection height, a revert included (a reorganisation can turn it into a
+/// success); once buried, a revert moved nothing and the retry is clear.
+#[tokio::test]
+async fn req_sw_16_the_retry_gate_refuses_a_burn_above_the_detection_height() {
+    let w = World::new().await;
+    let key = w.deposit("user_1", 1, 5 * USDC);
+    let messenger = w.messenger();
+    w.src
+        .lock()
+        .unwrap()
+        .set_allowance(w.client, messenger, U256::MAX);
+    let sweeper = w.burner();
+    w.pass(&sweeper).await;
+    let intent = w.open_intent("user_1").unwrap();
+    w.src.lock().unwrap().burn_reverts = true;
+    w.mine();
+    // The intent is under review (as after a nonce-used verdict).
+    w.db.move_sweep_intent(intent.id, "pending", "review")
+        .unwrap();
+    let gate = sweeper
+        .settle_landed_before_retry(std::slice::from_ref(&key), false)
+        .await
+        .unwrap();
+    match gate {
+        RetryGate::Refused(why) => assert!(why.contains("detection height"), "{why}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    w.bury();
+    let gate = sweeper
+        .settle_landed_before_retry(std::slice::from_ref(&key), false)
+        .await
+        .unwrap();
+    assert_eq!(gate, RetryGate::Clear);
+}
+
+// ------------------------------------------------------------ approvals
+
+/// REQ-SW-16: approvals that are accepted but leave the allowance short are
+/// not sent forever: after two, the deposit goes to `sweep_review`.
+#[tokio::test]
+async fn req_sw_16_approvals_that_leave_the_allowance_short_stop_after_two() {
+    let w = World::new().await;
+    let key = w.deposit("user_1", 1, 5 * USDC);
+    w.src.lock().unwrap().approve_noop = true;
+    let sweeper = w.burner();
+    w.pass(&sweeper).await; // the first approval
+    for _ in 0..2 {
+        w.mine();
+        w.bury();
+        w.pass(&sweeper).await; // accepted, allowance still short
+    }
+    assert_eq!(w.intents_in("succeeded").len(), 2);
+    assert_eq!(w.nonce(w.client), 2);
+    assert!(w.open_intent("user_1").is_none());
+    assert_eq!(
+        w.db.get_review_kind(CHAIN, &key).unwrap().as_deref(),
+        Some("sweep_review")
+    );
+    for _ in 0..3 {
+        w.pass(&sweeper).await;
+        w.mine();
+    }
+    assert_eq!(w.nonce(w.client), 2, "no third approval");
+    assert!(w.parts(&key).is_empty());
 }

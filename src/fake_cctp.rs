@@ -213,6 +213,9 @@ pub struct CctpChain {
     pub receive_reverts_nonces: HashSet<B256>,
     /// `send_raw` mines a block with the transaction at once.
     pub auto_mine: bool,
+    /// `approve` succeeds (with its `Approval` log) but leaves the allowance
+    /// as it was: a token that does not keep what it is given.
+    pub approve_noop: bool,
 }
 
 pub type SharedCctp = Arc<Mutex<CctpChain>>;
@@ -270,6 +273,7 @@ impl CctpChain {
             receive_reverts_all: false,
             receive_reverts_nonces: HashSet::new(),
             auto_mine: false,
+            approve_noop: false,
         }
     }
 
@@ -683,7 +687,9 @@ impl CctpChain {
         let tok = self.dep.token;
         if sel_is::<IErc20::approveCall>(input) {
             let c = IErc20::approveCall::abi_decode(input, true).map_err(|e| e.to_string())?;
-            st.allowance.insert((caller, c.spender), c.value);
+            if !self.approve_noop {
+                st.allowance.insert((caller, c.spender), c.value);
+            }
             logs.push(RawLog::of(
                 tok,
                 &IErc20::Approval {

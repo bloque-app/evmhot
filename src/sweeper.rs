@@ -56,6 +56,8 @@ pub(crate) enum CrashPoint {
     AfterIntentCreated,
     /// After the signed transaction is stored, before it is broadcast.
     AfterSigned,
+    /// After a reverted burn's part is abandoned, before its intent ends.
+    PartAbandonedIntentOpen,
 }
 
 /// How long to wait after a faucet top-up before reading the balance again.
@@ -560,7 +562,11 @@ impl Sweeper {
                             .blocking(move |db| db.move_sweep_intent(id, "review_gone", "review"))
                             .await?;
                         // The review is final: a burn part of it stops counting
-                        // as committed (it never showed a receipt).
+                        // as committed (it never showed a receipt). The intent
+                        // ends first here, because until it does a late receipt
+                        // may still show the burn; a stop between the two writes
+                        // leaves a `burning` part under a `review` intent, which
+                        // the source leg's healer abandons.
                         self.abandon_burn_part(intent).await?;
                     }
                 }
@@ -618,6 +624,19 @@ impl Sweeper {
                     let Some(receipt) = self.provider.get_transaction_receipt(hash).await? else {
                         continue;
                     };
+                    if kind == Some(cctp_leg::CctpKind::Burn) {
+                        // REQ-SW-16: a burn's receipt above the detection height, a
+                        // revert included, is not final: a reorganisation can turn
+                        // it into a success. Nothing is retried on it.
+                        let height = self.detection_height().await?;
+                        if receipt.block_number.is_none_or(|b| b > height) {
+                            return Ok(RetryGate::Refused(format!(
+                                "cctp_burn burn {} is mined above the detection height {height}; \
+                                 retry once it is buried",
+                                tx.hash
+                            )));
+                        }
+                    }
                     if !receipt.inner.status() {
                         continue; // reverted: nothing moved
                     }
@@ -1120,9 +1139,10 @@ impl Sweeper {
                 "[{}] sweep intent {} was never signed; dropping it",
                 self.chain.name, intent.id
             );
-            self.finish_intent(intent.id, "dropped").await?;
-            // A burn never signed never happened.
+            // A burn never signed never happened: its part is abandoned first,
+            // then the intent ends (a stop between the two is applied again).
             self.abandon_burn_part(intent).await?;
+            self.finish_intent(intent.id, "dropped").await?;
             return Ok(Resolution::Done);
         }
         match self.find_final_receipt(intent).await? {

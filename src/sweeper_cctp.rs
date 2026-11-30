@@ -7,6 +7,11 @@
 //! stored, broadcast, rebroadcast, repriced and reviewed by the same code as a
 //! transfer. What differs is planned and judged here.
 //!
+//! A burn whose receipt is a success but fails the check is `landed`: its
+//! funds left the address, so the part stays committed and is never abandoned
+//! by any automatic path; only an operator's resolution (not built) may change
+//! it (INV-5).
+//!
 //! Left for later tasks:
 //! - T-005-05: parts in flight in what a deposit is owed in general, in the
 //!   `REQ-SW-14` reservation and in `REQ-SW-3`, and the `burned` state. Until
@@ -43,6 +48,11 @@ use tracing::{debug, error, info, warn};
 /// `cctp_config` is raised when a spell starts or its reason changes, then
 /// again hourly while it lasts.
 const CCTP_CONFIG_REPEAT: Duration = Duration::from_secs(60 * 60);
+
+/// Accepted approvals of one messenger for one deposit after which an
+/// allowance still short of the part sends the deposit to review instead of
+/// approving again: the token does not keep the allowance it was given.
+const MAX_SHORT_APPROVALS: usize = 2;
 
 /// Which source-leg transaction an intent carries. Named in its group key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -681,6 +691,12 @@ impl Sweeper {
             .ok_or_else(|| anyhow!("token {token_str}'s target is not cctp_burn"))?;
         let token = Address::from_str(&token_str)?;
 
+        // 0. A part left `burning` under an intent that ended without a burn (a
+        // process stopped between the two writes) is abandoned before anything
+        // is counted. A `landed` part is never touched.
+        let keys: Vec<String> = deposits.iter().map(|d| d.key.clone()).collect();
+        self.abandon_closed_burning_parts(&keys).await?;
+
         // 1. A per_transfer target needs each deposit's sender (REQ-SW-15).
         let (live, no_sender): (Vec<Erc20Deposit>, Vec<Erc20Deposit>) =
             deposits.into_iter().partition(|d| d.from_address.is_some());
@@ -798,6 +814,28 @@ impl Sweeper {
             .await
             .map_err(ReadErr::into_anyhow)?
             ._0;
+            if allowance < amount {
+                let approvals = self
+                    .accepted_approvals(&deposit.key, cctp.token_messenger)
+                    .await?;
+                if approvals.len() >= MAX_SHORT_APPROVALS {
+                    warn!(
+                        "[{}] deposit {}: {} accepted approvals of the messenger left the \
+                         allowance at {allowance}, below {amount}; not approving again",
+                        self.chain.name,
+                        deposit.key,
+                        approvals.len()
+                    );
+                    self.send_to_review(
+                        std::slice::from_ref(&deposit.key),
+                        "sweep_review",
+                        approvals.last().map(String::as_str),
+                        false,
+                    )
+                    .await?;
+                    continue;
+                }
+            }
             let sent = if allowance < amount {
                 info!(
                     "[{}] deposit {}: allowance {allowance} to the messenger is below {amount}; approving",
@@ -851,6 +889,22 @@ impl Sweeper {
             }
         }
         Ok(Outcome::Idle)
+    }
+
+    /// The newest transaction of each accepted approval of `messenger` made
+    /// for a deposit.
+    async fn accepted_approvals(&self, key: &str, messenger: Address) -> Result<Vec<String>> {
+        let c = self.chain.name.clone();
+        Ok(self
+            .db
+            .blocking(move |db| db.sweep_intents_in_state(&c, "succeeded"))
+            .await?
+            .into_iter()
+            .filter(|i| kind(i) == Some(CctpKind::Approve))
+            .filter(|i| i.keys.iter().any(|k| k == key))
+            .filter(|i| Address::from_str(&i.target).ok() == Some(messenger))
+            .filter_map(|i| i.txs.last().map(|t| t.hash.clone()))
+            .collect())
     }
 
     async fn destination_head(&self, destination: &str) -> Result<u64> {
@@ -1016,10 +1070,14 @@ impl Sweeper {
         Ok(())
     }
 
-    /// Failed deposits' `burning` parts whose burn intent ended without a burn
-    /// (failed, dropped, a final review, or closed by an operator) are
+    /// `burning` parts of these deposits whose burn intent ended without a
+    /// burn (failed, dropped, a final review, or closed by an operator) are
     /// abandoned. Normally the part is abandoned when its intent ends; this
-    /// covers a process that stopped between the two writes.
+    /// covers a process that stopped between the two writes. Only `burning`
+    /// parts are looked at: a `landed` part (a burn that left the address and
+    /// failed its check) is never abandoned here (INV-5). A burn that landed is
+    /// marked `landed` before its intent ends in review, so a `burning` part
+    /// under a `review` intent is one whose burn never showed a receipt.
     pub(super) async fn abandon_closed_burning_parts(&self, keys: &[String]) -> Result<()> {
         let mut parts: Vec<CctpPart> = Vec::new();
         for key in keys {
@@ -1094,9 +1152,15 @@ impl Sweeper {
                     .await?
                     .ok_or_else(|| anyhow!("burn intent {} has no part", intent.id))?;
                 if !receipt.inner.status() {
+                    // Reverted at or below the detection height: nothing left the
+                    // address. The part is abandoned before the intent ends, so a
+                    // stop between the two writes is applied again next pass (both
+                    // writes are guarded by state).
                     warn!("[{}] burn {} reverted", self.chain.name, tx.hash);
-                    self.finish_intent(intent.id, "failed").await?;
                     self.abandon_burn_part(intent).await?;
+                    #[cfg(test)]
+                    self.crash_if(super::CrashPoint::PartAbandonedIntentOpen)?;
+                    self.finish_intent(intent.id, "failed").await?;
                     self.record_failure(
                         &intent.keys,
                         &format!("burn reverted (receipt status 0): {}", tx.hash),
@@ -1132,11 +1196,31 @@ impl Sweeper {
                         self.release_if_reviewed(intent).await
                     }
                     BurnVerdict::Review(why) => {
-                        warn!("[{}] burn {} needs review: {why}", self.chain.name, tx.hash);
+                        // INV-5: the receipt is a success, so funds may have left the
+                        // address. The part is `landed` (committed, never abandoned
+                        // automatically) before anything else is written: the deposit
+                        // stays owed nothing for that part, whatever its status later.
+                        warn!(
+                            "[{}] burn {} landed but needs review: {why}",
+                            self.chain.name, tx.hash
+                        );
+                        let landed = BurnRecord {
+                            tx_hash: tx.hash.clone(),
+                            block_number: receipt.block_number.unwrap_or_default(),
+                            block_hash: receipt
+                                .block_hash
+                                .map(|h| h.to_string())
+                                .unwrap_or_default(),
+                            accepted_at: now_unix(),
+                            message: String::new(),
+                        };
+                        let id = part.id;
+                        self.db
+                            .blocking(move |db| db.mark_cctp_part_landed(id, &landed))
+                            .await?;
                         self.send_to_review(&intent.keys, "sweep_review", Some(&tx.hash), false)
                             .await?;
                         self.finish_intent(intent.id, "review").await?;
-                        self.abandon_burn_part(intent).await?;
                         Ok(false)
                     }
                     BurnVerdict::Reverted => unreachable!("checked above"),

@@ -177,7 +177,7 @@ CREATE TABLE IF NOT EXISTS cctp_parts (
   deposit_key TEXT NOT NULL,
   part_index BIGINT NOT NULL,
   amount TEXT NOT NULL,
-  state TEXT NOT NULL CHECK (state IN ('burning', 'burned', 'attested', 'minted', 'abandoned')),
+  state TEXT NOT NULL CHECK (state IN ('burning', 'burned', 'attested', 'minted', 'abandoned', 'landed')),
   burn_intent_id BIGINT NOT NULL REFERENCES sweep_intents (id),
   dest_head BIGINT NOT NULL,
   token_messenger TEXT NOT NULL,
@@ -207,8 +207,22 @@ CREATE TABLE IF NOT EXISTS cctp_parts (
   mint_amount TEXT,
   burn_message TEXT
 );
--- V7 (F-005 T-005-04): the message an accepted burn's MessageSent carried.
+-- V7 (F-005 T-005-04): the message an accepted burn's MessageSent carried, and a sixth
+-- state, `landed` (a burn whose receipt is a success but fails the check: committed, never
+-- abandoned automatically). A table made by V6 has the five-state CHECK under its default
+-- name; it is widened once, and a later boot finds it widened and changes nothing.
 ALTER TABLE cctp_parts ADD COLUMN IF NOT EXISTS burn_message TEXT;
+DO $do$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_constraint
+             WHERE conrelid = 'cctp_parts'::regclass AND conname = 'cctp_parts_state_check'
+               AND pg_get_constraintdef(oid) NOT LIKE '%landed%') THEN
+    ALTER TABLE cctp_parts DROP CONSTRAINT cctp_parts_state_check;
+    ALTER TABLE cctp_parts ADD CONSTRAINT cctp_parts_state_check
+      CHECK (state IN ('burning', 'burned', 'attested', 'minted', 'abandoned', 'landed'));
+  END IF;
+END
+$do$;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_cctp_parts_burn_intent ON cctp_parts (burn_intent_id);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_cctp_parts_part ON cctp_parts (chain, deposit_key, part_index) WHERE state <> 'abandoned';
 CREATE UNIQUE INDEX IF NOT EXISTS uq_cctp_parts_nonce ON cctp_parts (chain, nonce) WHERE nonce IS NOT NULL;

@@ -819,6 +819,17 @@ impl Db {
         }
     }
 
+    /// `burning` -> `landed`: the burn's receipt is a success that fails the
+    /// burn check (INV-5). `burn` names that transaction (its `message` is
+    /// empty: nothing was accepted). False when the part is not `burning`.
+    /// Nothing but an operator's resolution moves a part out of `landed`.
+    pub fn mark_cctp_part_landed(&self, id: i64, burn: &BurnRecord) -> Result<bool> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.mark_cctp_part_landed(id, burn),
+            DbInner::Postgres(p) => p.mark_cctp_part_landed(id, burn),
+        }
+    }
+
     /// `burning` -> `abandoned`: the burn never happened. False when the part is not `burning`.
     pub fn abandon_cctp_part(&self, id: i64) -> Result<bool> {
         match self.inner.as_ref() {
