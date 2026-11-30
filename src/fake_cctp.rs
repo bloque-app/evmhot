@@ -1535,6 +1535,9 @@ struct IrisInner {
     delay_reason: Option<String>,
     report_mint_tx: bool,
     reattest_supported: bool,
+    /// Renew the expiry of a live (not yet expired) message when asked. ASSUMED:
+    /// Circle documents no such thing (plan.md, unverified).
+    reattest_renews_live: bool,
     /// Answer a re-attestation with the nonce in decimal (Circle's example) rather than hex.
     reattest_nonce_decimal: bool,
     fee_executed: U256,
@@ -1575,6 +1578,7 @@ impl IrisStub {
                 delay_reason: None,
                 report_mint_tx: false,
                 reattest_supported: true,
+                reattest_renews_live: false,
                 reattest_nonce_decimal: false,
                 fee_executed: U256::ZERO,
                 attested: HashMap::new(),
@@ -1616,6 +1620,12 @@ impl IrisStub {
     /// Whether `POST /v2/reattest` works at all.
     pub fn set_reattest_supported(&self, on: bool) {
         self.inner.lock().unwrap().reattest_supported = on;
+    }
+
+    /// Whether a re-attestation also renews the expiry of a message that has
+    /// not expired yet (off by default; an assumption, see `IrisInner`).
+    pub fn set_reattest_renews_live(&self, on: bool) {
+        self.inner.lock().unwrap().reattest_renews_live = on;
     }
 
     /// Answer re-attestations with a decimal nonce, as Circle's example does.
@@ -1854,10 +1864,11 @@ impl IrisStub {
         let pre_finality = m.finality_threshold_executed < FINALITY_THRESHOLD_FINALIZED;
         // Expired for a relay in the next block, as the contract judges it.
         let expired = a.expiration_block != 0 && a.expiration_block <= head + 1;
-        if !pre_finality && !expired {
+        let renews_live = g.reattest_renews_live && a.expiration_block != 0;
+        if !pre_finality && !expired && !renews_live {
             return error_body(400);
         }
-        let new_expiration = expired.then(|| head + g.expiry_blocks.max(1));
+        let new_expiration = (expired || renews_live).then(|| head + g.expiry_blocks.max(1));
         g.reattest_queue.push(QueuedReattest {
             nonce,
             finalize: pre_finality,

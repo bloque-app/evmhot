@@ -1,3 +1,5 @@
+#[path = "sweeper_attest.rs"]
+mod attest_leg;
 #[path = "sweeper_cctp.rs"]
 mod cctp_leg;
 
@@ -57,6 +59,12 @@ pub struct Sweeper {
     /// `sender_unchecked` was last raised. In memory: a restart starts the hour
     /// again (the spec does not ask for more).
     sender_unchecked: std::sync::Mutex<HashMap<String, cctp_leg::SenderUnchecked>>,
+    /// The attestation API's clients, 429 gate and clock (`REQ-SW-18`), shared
+    /// by every network's sweeper; none means no attestation is polled.
+    attestation: Option<Arc<crate::attestation_client::AttestationHub>>,
+    /// Each burned part's poll schedule, by part id. In memory: `accepted_at`
+    /// is stored, so a restart loses only the once-a-minute spacing.
+    attest_polls: std::sync::Mutex<HashMap<i64, attest_leg::PartPoll>>,
     /// Test-only: the `eth_getCode` reads of the sender check made so far.
     #[cfg(test)]
     code_reads: std::sync::atomic::AtomicU64,
@@ -171,6 +179,8 @@ impl Sweeper {
             tokens_with_parts: std::sync::Mutex::new(HashSet::new()),
             sender_endpoints: Vec::new(),
             sender_unchecked: std::sync::Mutex::new(HashMap::new()),
+            attestation: None,
+            attest_polls: std::sync::Mutex::new(HashMap::new()),
             #[cfg(test)]
             code_reads: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -311,6 +321,11 @@ impl Sweeper {
                     self.chain.name, e
                 );
             }
+        }
+        // REQ-SW-18: burned parts are attested (and attested ones renewed);
+        // a part's trouble never fails the pass.
+        if let Err(e) = self.attest_parts().await {
+            warn!("[{}] attestation pass failed: {:?}", self.chain.name, e);
         }
         Ok(())
     }
