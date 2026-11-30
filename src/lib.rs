@@ -1,5 +1,6 @@
 // Library modules
 pub mod cctp;
+pub mod cctp_routes;
 pub mod config;
 pub mod db;
 pub(crate) mod faucet;
@@ -333,6 +334,13 @@ impl HotWalletService {
         })
         .await
         .map_err(|e| anyhow::anyhow!("Db init task panicked or was cancelled: {e}"))??;
+
+        // REQ-SW-19: a configuration that drops or edits a cctp_burn target that
+        // committed deposits depend on does not start.
+        let chains_for_check = config.chains.clone();
+        db.blocking(move |db| crate::cctp_routes::refuse_config_change(db, &chains_for_check))
+            .await?;
+
         let wallet = Wallet::new(config.mnemonic.clone());
 
         let mut chains = Vec::with_capacity(config.chains.len());

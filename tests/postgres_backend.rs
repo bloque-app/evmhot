@@ -1629,6 +1629,11 @@ fn postgres_f002a_upgrades_the_production_ledger_schema() {
         ("sweeps", 0),
         ("sweep_intents", 0),
         ("sweep_alerts", 0),
+        // F-005 (V6): the cctp_burn store, empty.
+        ("deposit_routes", 0),
+        ("sender_verdicts", 0),
+        ("cctp_parts", 0),
+        ("cctp_relay_intents", 0),
     ] {
         assert_eq!(count(&mut client, table), n, "{table} after the upgrade");
     }
@@ -1738,4 +1743,710 @@ fn postgres_f002a_upgrades_the_production_ledger_schema() {
         "a second start changes no column"
     );
     drop(db);
+}
+
+// ---------------------------------------------------------------- F-005
+
+mod f005 {
+    use super::*;
+    use evmhot::cctp_routes::{plan_deposit_route, refuse_config_change};
+    use evmhot::config::{parse_chains_toml, ChainConfig};
+    use evmhot::db::{
+        AttestationRecord, BurnRecord, CctpParams, DepositRoute, IntentTx, MintRecord, NewCctpPart,
+        NewRelayIntent, NewSweepIntent, PartState, Route, RouteChange, SenderVerdict,
+    };
+
+    pub const BASE_USDC: &str = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+    const CLIENT: &str = "https://client.example.invalid/hooks/reserve";
+    const STRANGER: &str = "https://client.example.invalid/hooks/third";
+
+    fn chains(replace: &[(&str, &str)]) -> Vec<ChainConfig> {
+        let mut toml = include_str!("fixtures/cctp_burn/valid.toml").to_string();
+        for (from, to) in replace {
+            assert!(toml.contains(from), "fixture lacks {from}");
+            toml = toml.replace(from, to);
+        }
+        parse_chains_toml(&toml).unwrap()
+    }
+
+    /// The fixture with one more client listed: a change to `clients`.
+    fn chains_with_more_clients() -> Vec<ChainConfig> {
+        chains(&[(
+            "clients = [\"https://client.example.invalid/hooks/reserve\"]",
+            "clients = [\"https://client.example.invalid/hooks/reserve\", \
+             \"https://client.example.invalid/hooks/other\"]",
+        )])
+    }
+
+    fn usdc_deposit(db: &Db, tx: &str, log_index: u64) -> String {
+        db.record_erc20_deposit_atomic(
+            &evmhot::db::NewErc20Deposit {
+                chain: "base".to_string(),
+                tx_hash: tx.to_string(),
+                log_index,
+                account_id: "acct-a".to_string(),
+                amount: "30000000".to_string(),
+                token_address: BASE_USDC.to_string(),
+                token_symbol: "USDC".to_string(),
+                from_address: Some("0xsender".to_string()),
+            },
+            None,
+        )
+        .unwrap();
+        format!("{tx}:{log_index}")
+    }
+
+    /// A burn intent for a deposit; `n` keeps the address (and so the open-intent
+    /// rule) apart between intents.
+    fn burn_intent(db: &Db, key: &str, part_index: u64, n: u32) -> i64 {
+        db.create_sweep_intent(&NewSweepIntent {
+            chain: "base".to_string(),
+            account_id: format!("acct-burn-{n}"),
+            address: format!("0xdeposit-{n}"),
+            token_address: BASE_USDC.to_string(),
+            group_key: format!("g-{key}-{part_index}"),
+            keys: vec![key.to_string()],
+            part_index,
+            amount: "10000000".to_string(),
+            target: "0xminter".to_string(),
+        })
+        .unwrap()
+    }
+
+    fn params() -> CctpParams {
+        CctpParams {
+            token_messenger: "0x28b5a0e9c621a5badaa536219b3a228c8168cf5d".to_string(),
+            message_transmitter: "0x81d40f21f12a8f0e3252bccb954d722d4c464b64".to_string(),
+            destination: "polygon".to_string(),
+            destination_token: "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359".to_string(),
+            mint_recipient: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            source_domain: 6,
+            destination_domain: 7,
+            attestation_url: "https://attestation.example.invalid".to_string(),
+            min_finality_threshold: 2000,
+            max_fee: "0".to_string(),
+        }
+    }
+
+    fn new_part(key: &str, part_index: u64, intent: i64) -> NewCctpPart {
+        NewCctpPart {
+            chain: "base".to_string(),
+            deposit_key: key.to_string(),
+            part_index,
+            amount: "10000000".to_string(),
+            burn_intent_id: intent,
+            dest_head: 777_000,
+            params: params(),
+        }
+    }
+
+    fn burn() -> BurnRecord {
+        BurnRecord {
+            tx_hash: "0xburn".to_string(),
+            block_number: 41,
+            block_hash: "0xburnblock".to_string(),
+            accepted_at: 1_700_000_000,
+        }
+    }
+
+    fn attestation(nonce: &str, message: &str) -> AttestationRecord {
+        AttestationRecord {
+            message: message.to_string(),
+            message_hash: format!("{message}-hash"),
+            nonce: nonce.to_string(),
+            expiration_block: 0,
+            attestation: format!("{message}-att"),
+        }
+    }
+
+    fn mint() -> MintRecord {
+        MintRecord {
+            tx_hash: "0xmint".to_string(),
+            block_number: 9_000,
+            block_hash: "0xmintblock".to_string(),
+            log_index: 12,
+            amount: "10000000".to_string(),
+        }
+    }
+
+    fn tx(hash: &str) -> IntentTx {
+        IntentTx {
+            hash: hash.to_string(),
+            raw: format!("0xraw{hash}"),
+            max_fee: "100".to_string(),
+            max_priority: "2".to_string(),
+        }
+    }
+
+    /// REQ-SW-19: a route is stored when the first sweep is planned and stays.
+    pub fn assert_routes_and_verdicts(db: &Db) {
+        let key = usdc_deposit(db, "0xroute", 0);
+        assert_eq!(db.get_deposit_route("base", &key).unwrap(), None);
+
+        let reserve = DepositRoute::cctp_burn("{\"clients\":[\"a\"]}");
+        let fix = db
+            .fix_deposit_route("base", &key, BASE_USDC, &reserve)
+            .unwrap();
+        assert_eq!(
+            (fix.effective.clone(), fix.change),
+            (reserve.clone(), RouteChange::Recorded)
+        );
+        assert_eq!(
+            db.get_deposit_route("base", &key).unwrap(),
+            Some(reserve.clone())
+        );
+        let fix = db
+            .fix_deposit_route("base", &key, BASE_USDC, &reserve)
+            .unwrap();
+        assert_eq!(fix.change, RouteChange::Unchanged);
+
+        // No part was ever burned: the registration's current route applies.
+        let fix = db
+            .fix_deposit_route("base", &key, BASE_USDC, &DepositRoute::others())
+            .unwrap();
+        assert_eq!(
+            fix.change,
+            RouteChange::Replaced {
+                from: reserve.clone()
+            }
+        );
+        assert_eq!(fix.effective, DepositRoute::others());
+        // An `others` route is never moved.
+        let fix = db
+            .fix_deposit_route("base", &key, BASE_USDC, &reserve)
+            .unwrap();
+        assert_eq!(fix.change, RouteChange::Kept);
+        assert_eq!(fix.effective, DepositRoute::others());
+
+        // A cctp_burn route with a part (burning or later) is fixed.
+        let key2 = usdc_deposit(db, "0xroute", 1);
+        db.fix_deposit_route("base", &key2, BASE_USDC, &reserve)
+            .unwrap();
+        let intent = burn_intent(db, &key2, 0, 1);
+        let part = db.create_cctp_part(&new_part(&key2, 0, intent)).unwrap();
+        let fix = db
+            .fix_deposit_route("base", &key2, BASE_USDC, &DepositRoute::others())
+            .unwrap();
+        assert_eq!(fix.change, RouteChange::Kept);
+        assert_eq!(fix.effective, reserve);
+        // ... until the part is abandoned: then it never burned.
+        assert!(db.abandon_cctp_part(part).unwrap());
+        let fix = db
+            .fix_deposit_route("base", &key2, BASE_USDC, &DepositRoute::others())
+            .unwrap();
+        assert!(matches!(fix.change, RouteChange::Replaced { .. }));
+
+        // REQ-SW-17: one verdict per deposit, decided once.
+        assert_eq!(db.get_sender_verdict("base", &key).unwrap(), None);
+        assert_eq!(
+            db.record_sender_verdict("base", &key, SenderVerdict::Delegation)
+                .unwrap(),
+            SenderVerdict::Delegation
+        );
+        assert_eq!(
+            db.record_sender_verdict("base", &key, SenderVerdict::Contract)
+                .unwrap(),
+            SenderVerdict::Delegation,
+            "the first verdict stands"
+        );
+        assert_eq!(
+            db.get_sender_verdict("base", &key).unwrap(),
+            Some(SenderVerdict::Delegation)
+        );
+        assert_eq!(db.get_sender_verdict("base", &key2).unwrap(), None);
+        // Each verdict value round-trips; the key is the network and the deposit.
+        assert_eq!(
+            db.record_sender_verdict("base", &key2, SenderVerdict::Empty)
+                .unwrap(),
+            SenderVerdict::Empty
+        );
+        assert_eq!(
+            db.record_sender_verdict("polygon", &key2, SenderVerdict::Contract)
+                .unwrap(),
+            SenderVerdict::Contract
+        );
+        assert!(!SenderVerdict::Contract.may_burn() && SenderVerdict::Empty.may_burn());
+    }
+
+    /// REQ-SW-16, REQ-SW-18: a part from its burn intent to its mint.
+    pub fn assert_part_lifecycle(db: &Db) {
+        let key = usdc_deposit(db, "0xpart", 0);
+        let reserve = DepositRoute::cctp_burn("{}");
+        db.fix_deposit_route("base", &key, BASE_USDC, &reserve)
+            .unwrap();
+        assert!(db.committed_cctp_deposits(None, None).unwrap().is_empty());
+
+        let i0 = burn_intent(db, &key, 0, 10);
+        let p0 = db.create_cctp_part(&new_part(&key, 0, i0)).unwrap();
+        let part = db.get_cctp_part(p0).unwrap().unwrap();
+        assert_eq!(part.state, PartState::Burning);
+        assert_eq!((part.dest_head, part.part_index), (777_000, 0));
+        assert_eq!(part.params, params());
+        assert_eq!(
+            (
+                part.burn.clone(),
+                part.attestation.clone(),
+                part.mint.clone()
+            ),
+            (None, None, None)
+        );
+        assert!(!part.state.in_flight());
+        // A burn that may be signed commits the deposit.
+        let committed = db
+            .committed_cctp_deposits(Some("base"), Some(BASE_USDC))
+            .unwrap();
+        assert_eq!(committed.len(), 1);
+        assert_eq!(
+            (&committed[0].deposit_key, &committed[0].target_snapshot),
+            (&key, &"{}".to_string())
+        );
+        assert!(db
+            .committed_cctp_deposits(Some("polygon"), None)
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .committed_cctp_deposits(None, Some("0xother"))
+            .unwrap()
+            .is_empty());
+
+        // One part per burn intent, one live part per (deposit, part index).
+        assert!(db.create_cctp_part(&new_part(&key, 5, i0)).is_err());
+        let i0b = burn_intent(db, &key, 0, 11);
+        assert!(db.create_cctp_part(&new_part(&key, 0, i0b)).is_err());
+
+        // States move in order only.
+        let a = attestation("0xnonce0", "msg-1");
+        assert!(
+            !db.record_cctp_attestation(p0, &a).unwrap(),
+            "not burned yet"
+        );
+        assert!(!db.record_cctp_mint(p0, &mint()).unwrap());
+        assert!(db.mark_cctp_part_burned(p0, &burn()).unwrap());
+        assert!(!db.mark_cctp_part_burned(p0, &burn()).unwrap(), "once");
+        assert!(
+            !db.abandon_cctp_part(p0).unwrap(),
+            "a burned part is not abandoned"
+        );
+        let part = db.get_cctp_part(p0).unwrap().unwrap();
+        assert_eq!((part.state, part.burn), (PartState::Burned, Some(burn())));
+        assert!(part.state.in_flight());
+        assert!(
+            !db.record_cctp_mint(p0, &mint()).unwrap(),
+            "mint needs the attestation"
+        );
+
+        assert!(db.record_cctp_attestation(p0, &a).unwrap());
+        let part = db.get_cctp_part(p0).unwrap().unwrap();
+        assert_eq!(part.state, PartState::Attested);
+        assert_eq!(
+            (part.attestation.clone(), part.reattestations),
+            (Some(a.clone()), 0)
+        );
+        // A re-attestation replaces the message and counts.
+        let again = AttestationRecord {
+            expiration_block: 5_000,
+            ..attestation("0xnonce0", "msg-2")
+        };
+        assert!(db.record_cctp_attestation(p0, &again).unwrap());
+        let part = db.get_cctp_part(p0).unwrap().unwrap();
+        assert_eq!(
+            (part.attestation.clone(), part.reattestations),
+            (Some(again), 1)
+        );
+
+        // A nonce belongs to one part.
+        let i1 = burn_intent(db, &key, 1, 12);
+        let p1 = db.create_cctp_part(&new_part(&key, 1, i1)).unwrap();
+        assert!(db.mark_cctp_part_burned(p1, &burn()).unwrap());
+        assert!(db
+            .record_cctp_attestation(p1, &attestation("0xnonce0", "msg-x"))
+            .is_err());
+        assert!(db
+            .record_cctp_attestation(p1, &attestation("0xnonce1", "msg-y"))
+            .unwrap());
+
+        assert_eq!(
+            db.cctp_parts_in_state("base", PartState::Attested)
+                .unwrap()
+                .iter()
+                .map(|p| p.id)
+                .collect::<Vec<_>>(),
+            [p0, p1]
+        );
+        assert_eq!(db.cctp_parts_for_deposit("base", &key).unwrap().len(), 2);
+
+        // The mint settles a part; the deposit stays committed while parts are owed.
+        assert!(db.record_cctp_mint(p0, &mint()).unwrap());
+        assert!(!db.record_cctp_mint(p0, &mint()).unwrap());
+        let part = db.get_cctp_part(p0).unwrap().unwrap();
+        assert_eq!((part.state, part.mint), (PartState::Minted, Some(mint())));
+        assert!(!part.state.in_flight());
+        assert_eq!(db.committed_cctp_deposits(None, None).unwrap().len(), 1);
+        // Once the deposit is swept (every part minted) it is committed no more.
+        db.mark_erc20_deposits_swept_for_keys("base", std::slice::from_ref(&key))
+            .unwrap();
+        assert!(db.committed_cctp_deposits(None, None).unwrap().is_empty());
+
+        // An abandoned part frees its index for the next burn.
+        let key2 = usdc_deposit(db, "0xpart", 1);
+        db.fix_deposit_route("base", &key2, BASE_USDC, &reserve)
+            .unwrap();
+        let ia = burn_intent(db, &key2, 0, 13);
+        let pa = db.create_cctp_part(&new_part(&key2, 0, ia)).unwrap();
+        assert!(db.abandon_cctp_part(pa).unwrap());
+        assert!(db.committed_cctp_deposits(None, None).unwrap().is_empty());
+        let ib = burn_intent(db, &key2, 0, 14);
+        db.create_cctp_part(&new_part(&key2, 0, ib)).unwrap();
+        assert_eq!(db.committed_cctp_deposits(None, None).unwrap().len(), 1);
+    }
+
+    /// REQ-SW-18: relay intents never change their part; one open per destination.
+    pub fn assert_relay_intents(db: &Db) {
+        let key = usdc_deposit(db, "0xrelay", 0);
+        let i0 = burn_intent(db, &key, 0, 20);
+        let p0 = db.create_cctp_part(&new_part(&key, 0, i0)).unwrap();
+        let i1 = burn_intent(db, &key, 1, 21);
+        let p1 = db.create_cctp_part(&new_part(&key, 1, i1)).unwrap();
+        let relayer = "0xrelayer";
+
+        assert_eq!(db.open_cctp_relay_intent("polygon").unwrap(), None);
+        let r0 = db
+            .create_cctp_relay_intent(&NewRelayIntent {
+                chain: "polygon".to_string(),
+                part_id: p0,
+                relayer: relayer.to_string(),
+            })
+            .unwrap();
+        // The store refuses a second open relay intent on the destination.
+        assert!(db
+            .create_cctp_relay_intent(&NewRelayIntent {
+                chain: "polygon".to_string(),
+                part_id: p1,
+                relayer: relayer.to_string(),
+            })
+            .is_err());
+        // Another destination has its own relayer nonce.
+        let other = db
+            .create_cctp_relay_intent(&NewRelayIntent {
+                chain: "othernet".to_string(),
+                part_id: p1,
+                relayer: relayer.to_string(),
+            })
+            .unwrap();
+        assert!(db.close_cctp_relay_intent(other, "dropped").unwrap());
+
+        let open = db.open_cctp_relay_intent("polygon").unwrap().unwrap();
+        assert_eq!(
+            (open.id, open.part_id, open.state.as_str()),
+            (r0, p0, "pending")
+        );
+        assert_eq!(
+            (open.nonce, open.tx_hash.clone(), open.txs.len()),
+            (None, None, 0)
+        );
+
+        // Recorded before signing; re-signed at the same nonce for a repricing.
+        db.set_cctp_relay_intent_signed(r0, 7, &tx("0xa")).unwrap();
+        db.set_cctp_relay_intent_signed(r0, 9, &tx("0xb")).unwrap();
+        let open = db.open_cctp_relay_intent("polygon").unwrap().unwrap();
+        assert_eq!(open.nonce, Some(7), "the first nonce stays");
+        assert_eq!(open.tx_hash.as_deref(), Some("0xb"));
+        assert_eq!(open.raw_tx.as_deref(), Some("0xraw0xb"));
+        assert_eq!(open.txs, vec![tx("0xa"), tx("0xb")]);
+
+        assert!(db.close_cctp_relay_intent(r0, "pending").is_err());
+        assert!(db.close_cctp_relay_intent(r0, "nonsense").is_err());
+        assert!(db.close_cctp_relay_intent(r0, "failed").unwrap());
+        assert!(
+            !db.close_cctp_relay_intent(r0, "succeeded").unwrap(),
+            "already closed"
+        );
+        assert_eq!(db.open_cctp_relay_intent("polygon").unwrap(), None);
+
+        // The next relay, for the same part or another, may open.
+        let r1 = db
+            .create_cctp_relay_intent(&NewRelayIntent {
+                chain: "polygon".to_string(),
+                part_id: p0,
+                relayer: relayer.to_string(),
+            })
+            .unwrap();
+        let for_part = db.cctp_relay_intents_for_part(p0).unwrap();
+        assert_eq!(
+            for_part
+                .iter()
+                .map(|r| (r.id, r.state.as_str()))
+                .collect::<Vec<_>>(),
+            [(r0, "failed"), (r1, "pending")]
+        );
+        assert_eq!(db.cctp_relay_intents_for_part(p1).unwrap().len(), 1);
+    }
+
+    /// REQ-SW-19: the startup check, over the store and the loaded config.
+    pub fn assert_refuses_config_change(db: &Db) {
+        let base = chains(&[]);
+        // Plans a deposit's route as the sweeper will, from the configuration.
+        let plan = |key: &str, url: &str, cfg: &[ChainConfig]| {
+            let token_target = cfg[0].target_for_token(BASE_USDC);
+            plan_deposit_route(db, "base", key, BASE_USDC, &token_target, url)
+                .unwrap()
+                .0
+        };
+        let msg = |r: anyhow::Result<()>| format!("{:#}", r.unwrap_err());
+
+        // Nothing stored: any configuration starts.
+        refuse_config_change(db, &base).unwrap();
+        refuse_config_change(db, &[]).unwrap();
+
+        // A listed client's deposit is planned: routed to cctp_burn, no part yet.
+        let key = usdc_deposit(db, "0xcfg", 0);
+        assert_eq!(plan(&key, CLIENT, &base), Some(Route::CctpBurn));
+        // Another client's deposit is routed to `others`, which nothing guards.
+        let stranger = usdc_deposit(db, "0xcfg", 1);
+        assert_eq!(plan(&stranger, STRANGER, &base), Some(Route::Others));
+
+        // No part ever burned: not committed. Clients may change, or the target go.
+        let more = chains_with_more_clients();
+        refuse_config_change(db, &more).unwrap();
+        let mut dropped = chains(&[]);
+        dropped[0].token_targets.clear();
+        refuse_config_change(db, &dropped).unwrap();
+
+        // A part in flight: committed, and the edit is refused.
+        let intent = burn_intent(db, &key, 0, 30);
+        let part = db.create_cctp_part(&new_part(&key, 0, intent)).unwrap();
+        assert!(db.mark_cctp_part_burned(part, &burn()).unwrap());
+        refuse_config_change(db, &base).unwrap();
+        let err = msg(refuse_config_change(db, &more));
+        assert!(err.contains("refusing to start"), "{err}");
+        assert!(err.contains("changed: clients"), "{err}");
+        assert!(err.contains(&key), "{err}");
+        // Dropping the target, and dropping the whole network, are refused too.
+        let err = msg(refuse_config_change(db, &dropped));
+        assert!(err.contains("the target is dropped"), "{err}");
+        let err = msg(refuse_config_change(db, &base[1..]));
+        assert!(err.contains("the target is dropped"), "{err}");
+        // So is any other key: here `others`, and the recipient.
+        for (from, to, key_name) in [
+            (
+                "others = \"hold\"",
+                "others = { kind = \"transfer\", address = \"0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" }",
+                "others",
+            ),
+            (
+                "attestation_url = \"https://attestation.example.invalid\"",
+                "attestation_url = \"https://attestation2.example.invalid\"",
+                "attestation_url",
+            ),
+        ] {
+            let err = msg(refuse_config_change(db, &chains(&[(from, to)])));
+            assert!(err.contains(&format!("changed: {key_name}")), "{err}");
+        }
+        // The same deposit stays committed while attested, and while part-swept
+        // with parts still owed (a minted part, the deposit not yet swept).
+        assert!(db
+            .record_cctp_attestation(part, &attestation("0xcfgnonce", "m"))
+            .unwrap());
+        assert!(refuse_config_change(db, &more).is_err());
+        assert!(db.record_cctp_mint(part, &mint()).unwrap());
+        assert!(refuse_config_change(db, &more).is_err());
+
+        // Settled (the deposit is swept): nothing is committed, and it starts.
+        db.mark_erc20_deposits_swept_for_keys("base", std::slice::from_ref(&key))
+            .unwrap();
+        refuse_config_change(db, &more).unwrap();
+        refuse_config_change(db, &dropped).unwrap();
+        refuse_config_change(db, &base[1..]).unwrap();
+    }
+
+    pub fn seed(db: &Db) {
+        seed_account(db);
+    }
+}
+
+#[test]
+fn sqlite_f005_routes_and_verdicts() {
+    let tmp = NamedTempFile::new().unwrap();
+    let db = Db::new(tmp.path().to_str().unwrap()).unwrap();
+    f005::seed(&db);
+    f005::assert_routes_and_verdicts(&db);
+}
+
+#[test]
+fn sqlite_f005_part_lifecycle() {
+    let tmp = NamedTempFile::new().unwrap();
+    let db = Db::new(tmp.path().to_str().unwrap()).unwrap();
+    f005::seed(&db);
+    f005::assert_part_lifecycle(&db);
+}
+
+#[test]
+fn sqlite_f005_relay_intents() {
+    let tmp = NamedTempFile::new().unwrap();
+    let db = Db::new(tmp.path().to_str().unwrap()).unwrap();
+    f005::seed(&db);
+    f005::assert_relay_intents(&db);
+}
+
+#[test]
+fn sqlite_f005_refuses_a_config_change_while_committed() {
+    let tmp = NamedTempFile::new().unwrap();
+    let db = Db::new(tmp.path().to_str().unwrap()).unwrap();
+    f005::seed(&db);
+    f005::assert_refuses_config_change(&db);
+}
+
+#[test]
+fn postgres_f005_store_matches_sqlite() {
+    if !docker_available() {
+        eprintln!("skipping postgres_f005_store_matches_sqlite: Docker not available");
+        return;
+    }
+    let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let (_container, url) = start_postgres();
+    let db = connect_pg(&url, None, None);
+    f005::seed(&db);
+    // One store for all four, so the order matters: the startup check needs a
+    // store with nothing committed, and the part lifecycle leaves a part burning.
+    f005::assert_refuses_config_change(&db);
+    f005::assert_routes_and_verdicts(&db);
+    f005::assert_relay_intents(&db);
+    f005::assert_part_lifecycle(&db);
+}
+
+/// What the schema itself enforces, over raw SQL: a part's parameters and a
+/// relay intent's part never change, and the states and routes are closed sets.
+/// `exec` runs one statement and says whether it was refused.
+fn assert_f005_schema_guards(exec: &dyn Fn(&str) -> Result<(), String>) {
+    exec(
+        "INSERT INTO sweep_intents (chain, account_id, address, token_address, group_key, keys,
+           part_index, amount, target, state)
+         VALUES ('base', 'g', '0xg', '0xt', 'gk', '[]', 0, '1', '0xm', 'succeeded')",
+    )
+    .unwrap();
+    let id: &str = "(SELECT MAX(id) FROM sweep_intents)";
+    exec(&format!(
+        "INSERT INTO cctp_parts (chain, deposit_key, part_index, amount, state, burn_intent_id, dest_head,
+           token_messenger, message_transmitter, destination, destination_token, mint_recipient,
+           source_domain, destination_domain, attestation_url, min_finality_threshold, max_fee)
+         VALUES ('base', '0xk:0', 0, '1', 'burning', {id}, 5, '0xm', '0xt', 'polygon', '0xd', '0xr',
+           6, 7, 'https://a.example.invalid', 2000, '0')"
+    ))
+    .unwrap();
+    // The parameters never change; the progress columns do.
+    for column in [
+        "amount = '2'",
+        "mint_recipient = '0xother'",
+        "dest_head = 6",
+        "destination = 'x'",
+    ] {
+        assert!(
+            exec(&format!("UPDATE cctp_parts SET {column}")).is_err(),
+            "{column} must be refused"
+        );
+    }
+    exec("UPDATE cctp_parts SET state = 'burned', burn_tx_hash = '0xb'")
+        .expect("progress columns update");
+    assert!(exec("UPDATE cctp_parts SET state = 'bogus'").is_err());
+    assert!(exec("INSERT INTO deposit_routes VALUES ('base', 'k', '0xt', 'bogus', NULL)").is_err());
+    assert!(
+        exec("INSERT INTO deposit_routes VALUES ('base', 'k', '0xt', 'cctp_burn', NULL)").is_err(),
+        "a cctp_burn route has a snapshot"
+    );
+    assert!(
+        exec("INSERT INTO deposit_routes VALUES ('base', 'k', '0xt', 'others', '{}')").is_err(),
+        "an others route has none"
+    );
+    assert!(exec("INSERT INTO sender_verdicts VALUES ('base', 'k', 'bogus')").is_err());
+
+    exec(
+        "INSERT INTO cctp_relay_intents (chain, part_id, relayer, state)
+          VALUES ('polygon', (SELECT MAX(id) FROM cctp_parts), '0xr', 'pending')",
+    )
+    .unwrap();
+    assert!(
+        exec(
+            "INSERT INTO cctp_relay_intents (chain, part_id, relayer, state)
+              VALUES ('polygon', (SELECT MAX(id) FROM cctp_parts), '0xr', 'pending')"
+        )
+        .is_err(),
+        "one open relay intent per destination"
+    );
+    assert!(exec("UPDATE cctp_relay_intents SET part_id = part_id + 1").is_err());
+    assert!(exec("UPDATE cctp_relay_intents SET relayer = '0xother'").is_err());
+    exec("UPDATE cctp_relay_intents SET state = 'failed', nonce = 3").expect("progress updates");
+}
+
+#[test]
+fn sqlite_f005_schema_guards() {
+    let tmp = NamedTempFile::new().unwrap();
+    let path = tmp.path().to_str().unwrap().to_string();
+    drop(Db::new(&path).unwrap());
+    let conn = RusqliteConnection::open(&path).unwrap();
+    assert_f005_schema_guards(&|sql| conn.execute_batch(sql).map_err(|e| e.to_string()));
+}
+
+#[test]
+fn postgres_f005_schema_guards() {
+    if !docker_available() {
+        eprintln!("skipping postgres_f005_schema_guards: Docker not available");
+        return;
+    }
+    let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let (_container, url) = start_postgres();
+    drop(connect_pg(&url, None, None));
+    let client = std::cell::RefCell::new(raw_pg_client(&url));
+    assert_f005_schema_guards(&|sql| {
+        client
+            .borrow_mut()
+            .batch_execute(sql)
+            .map_err(|e| e.to_string())
+    });
+}
+
+/// V6 on an existing SQLite store: rows from before stay, the new tables are empty.
+#[test]
+fn sqlite_f005_migration_v6_keeps_existing_rows() {
+    let tmp = NamedTempFile::new().unwrap();
+    let mut conn = RusqliteConnection::open(tmp.path()).unwrap();
+    evmhot::db::migrations().to_version(&mut conn, 5).unwrap();
+    conn.execute_batch(
+        "INSERT INTO accounts VALUES ('acct-1', 5, '0xa1', 'https://hook.example/a');
+         INSERT INTO erc20_deposits (chain, tx_hash, log_index, account_id, amount, token_address,
+           token_symbol, status) VALUES ('base', '0xold', 1, 'acct-1', '7', '0xtok', 'USDC', 'detected');
+         INSERT INTO sweep_intents (chain, account_id, address, token_address, group_key, keys,
+           part_index, amount, target, state)
+         VALUES ('base', 'acct-1', '0xa1', '0xtok', 'g', '[\"0xold:1\"]', 0, '7', '0xt', 'pending');",
+    )
+    .unwrap();
+    evmhot::db::migrations().to_latest(&mut conn).unwrap();
+    let count = |table: &str| -> i64 {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(
+        (
+            count("accounts"),
+            count("erc20_deposits"),
+            count("sweep_intents")
+        ),
+        (1, 1, 1)
+    );
+    for table in [
+        "deposit_routes",
+        "sender_verdicts",
+        "cctp_parts",
+        "cctp_relay_intents",
+    ] {
+        assert_eq!(count(table), 0, "{table} starts empty");
+    }
+    // The old intent can carry a part.
+    conn.execute_batch(
+        "INSERT INTO cctp_parts (chain, deposit_key, part_index, amount, state, burn_intent_id,
+           dest_head, token_messenger, message_transmitter, destination, destination_token,
+           mint_recipient, source_domain, destination_domain, attestation_url,
+           min_finality_threshold, max_fee)
+         VALUES ('base', '0xold:1', 0, '7', 'burning', 1, 1, 'a', 'b', 'c', 'd', 'e', 6, 7, 'u', 2000, '0')",
+    )
+    .unwrap();
 }

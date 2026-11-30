@@ -150,3 +150,135 @@ CREATE TABLE IF NOT EXISTS sweep_alerts (
   kind TEXT NOT NULL,
   PRIMARY KEY (chain, deposit_key, kind)
 );
+
+-- F-005 (mirrors migrations/V6__cctp_burn.sql): the store for cctp_burn targets
+-- (amendment 0008). New tables only.
+CREATE TABLE IF NOT EXISTS deposit_routes (
+  chain TEXT NOT NULL,
+  deposit_key TEXT NOT NULL,
+  token_address TEXT NOT NULL,
+  route TEXT NOT NULL CHECK (route IN ('cctp_burn', 'others')),
+  target_snapshot TEXT,
+  PRIMARY KEY (chain, deposit_key),
+  CHECK ((route = 'cctp_burn') = (target_snapshot IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS idx_deposit_routes_token ON deposit_routes (chain, token_address, route);
+
+CREATE TABLE IF NOT EXISTS sender_verdicts (
+  chain TEXT NOT NULL,
+  deposit_key TEXT NOT NULL,
+  verdict TEXT NOT NULL CHECK (verdict IN ('empty', 'delegation', 'contract')),
+  PRIMARY KEY (chain, deposit_key)
+);
+
+CREATE TABLE IF NOT EXISTS cctp_parts (
+  id BIGSERIAL PRIMARY KEY,
+  chain TEXT NOT NULL,
+  deposit_key TEXT NOT NULL,
+  part_index BIGINT NOT NULL,
+  amount TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('burning', 'burned', 'attested', 'minted', 'abandoned')),
+  burn_intent_id BIGINT NOT NULL REFERENCES sweep_intents (id),
+  dest_head BIGINT NOT NULL,
+  token_messenger TEXT NOT NULL,
+  message_transmitter TEXT NOT NULL,
+  destination TEXT NOT NULL,
+  destination_token TEXT NOT NULL,
+  mint_recipient TEXT NOT NULL,
+  source_domain BIGINT NOT NULL,
+  destination_domain BIGINT NOT NULL,
+  attestation_url TEXT NOT NULL,
+  min_finality_threshold BIGINT NOT NULL,
+  max_fee TEXT NOT NULL,
+  burn_tx_hash TEXT,
+  burn_block_number BIGINT,
+  burn_block_hash TEXT,
+  burned_at BIGINT,
+  message TEXT,
+  message_hash TEXT,
+  nonce TEXT,
+  expiration_block BIGINT,
+  attestation TEXT,
+  reattestations BIGINT NOT NULL DEFAULT 0,
+  mint_tx_hash TEXT,
+  mint_block_number BIGINT,
+  mint_block_hash TEXT,
+  mint_log_index BIGINT,
+  mint_amount TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_cctp_parts_burn_intent ON cctp_parts (burn_intent_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_cctp_parts_part ON cctp_parts (chain, deposit_key, part_index) WHERE state <> 'abandoned';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_cctp_parts_nonce ON cctp_parts (chain, nonce) WHERE nonce IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_cctp_parts_state ON cctp_parts (chain, state);
+CREATE INDEX IF NOT EXISTS idx_cctp_parts_deposit ON cctp_parts (chain, deposit_key);
+
+-- A part's identity and parameters are set once. The trigger is created only when
+-- absent, so two tasks booting together do not race on DROP and CREATE.
+CREATE OR REPLACE FUNCTION cctp_parts_fixed() RETURNS trigger AS $$
+BEGIN
+  IF NEW.chain IS DISTINCT FROM OLD.chain
+     OR NEW.deposit_key IS DISTINCT FROM OLD.deposit_key
+     OR NEW.part_index IS DISTINCT FROM OLD.part_index
+     OR NEW.amount IS DISTINCT FROM OLD.amount
+     OR NEW.burn_intent_id IS DISTINCT FROM OLD.burn_intent_id
+     OR NEW.dest_head IS DISTINCT FROM OLD.dest_head
+     OR NEW.token_messenger IS DISTINCT FROM OLD.token_messenger
+     OR NEW.message_transmitter IS DISTINCT FROM OLD.message_transmitter
+     OR NEW.destination IS DISTINCT FROM OLD.destination
+     OR NEW.destination_token IS DISTINCT FROM OLD.destination_token
+     OR NEW.mint_recipient IS DISTINCT FROM OLD.mint_recipient
+     OR NEW.source_domain IS DISTINCT FROM OLD.source_domain
+     OR NEW.destination_domain IS DISTINCT FROM OLD.destination_domain
+     OR NEW.attestation_url IS DISTINCT FROM OLD.attestation_url
+     OR NEW.min_finality_threshold IS DISTINCT FROM OLD.min_finality_threshold
+     OR NEW.max_fee IS DISTINCT FROM OLD.max_fee THEN
+    RAISE EXCEPTION 'cctp_parts: a part''s identity and parameters never change';
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'cctp_parts_fixed' AND NOT tgisinternal) THEN
+    CREATE TRIGGER cctp_parts_fixed BEFORE UPDATE ON cctp_parts
+      FOR EACH ROW EXECUTE FUNCTION cctp_parts_fixed();
+  END IF;
+END
+$$;
+
+CREATE TABLE IF NOT EXISTS cctp_relay_intents (
+  id BIGSERIAL PRIMARY KEY,
+  chain TEXT NOT NULL,
+  part_id BIGINT NOT NULL REFERENCES cctp_parts (id),
+  relayer TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN
+    ('pending', 'succeeded', 'failed', 'dropped', 'review', 'review_gone', 'closed_by_operator')),
+  tx_hash TEXT,
+  nonce BIGINT,
+  raw_tx TEXT,
+  txs TEXT NOT NULL DEFAULT '[]',
+  passes BIGINT NOT NULL DEFAULT 0,
+  gone_block BIGINT NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_cctp_relay_intents_part ON cctp_relay_intents (part_id);
+CREATE INDEX IF NOT EXISTS idx_cctp_relay_intents_state ON cctp_relay_intents (chain, state);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_cctp_relay_intents_open ON cctp_relay_intents (chain) WHERE state = 'pending';
+
+CREATE OR REPLACE FUNCTION cctp_relay_intents_part_fixed() RETURNS trigger AS $$
+BEGIN
+  IF NEW.part_id IS DISTINCT FROM OLD.part_id
+     OR NEW.chain IS DISTINCT FROM OLD.chain
+     OR NEW.relayer IS DISTINCT FROM OLD.relayer THEN
+    RAISE EXCEPTION 'cctp_relay_intents: an intent never changes its part';
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'cctp_relay_intents_part_fixed' AND NOT tgisinternal) THEN
+    CREATE TRIGGER cctp_relay_intents_part_fixed BEFORE UPDATE ON cctp_relay_intents
+      FOR EACH ROW EXECUTE FUNCTION cctp_relay_intents_part_fixed();
+  END IF;
+END
+$$;

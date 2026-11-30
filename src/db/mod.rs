@@ -18,8 +18,15 @@
 //! time, based on the `DATABASE_URL` scheme. Call sites elsewhere in the
 //! crate (`lib.rs`, `monitor.rs`, `sweeper.rs`, `webhook.rs`, `api.rs`) are
 //! completely unaware of which backend is live.
+mod cctp;
 mod postgres;
 mod sqlite;
+
+pub use cctp::{
+    AttestationRecord, BurnRecord, CctpParams, CctpPart, CommittedDeposit, DepositRoute,
+    MintRecord, NewCctpPart, NewRelayIntent, PartState, RelayIntent, Route, RouteChange, RouteFix,
+    SenderVerdict,
+};
 
 use anyhow::Result;
 use std::time::Duration;
@@ -713,6 +720,184 @@ impl Db {
         match self.inner.as_ref() {
             DbInner::Sqlite(s) => s.blocking_erc20_deposits(chain, account_id, token_address),
             DbInner::Postgres(p) => p.blocking_erc20_deposits(chain, account_id, token_address),
+        }
+    }
+
+    // ---- cctp_burn store (amendment 0008, F-005) ----
+
+    /// The route stored for a deposit, if its first sweep was planned.
+    pub fn get_deposit_route(
+        &self,
+        chain: &str,
+        deposit_key: &str,
+    ) -> Result<Option<DepositRoute>> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.get_deposit_route(chain, deposit_key),
+            DbInner::Postgres(p) => p.get_deposit_route(chain, deposit_key),
+        }
+    }
+
+    /// Stores a deposit's route when its first sweep is planned (`REQ-SW-19`).
+    /// A stored route is fixed: it is replaced only when it is `cctp_burn` and no
+    /// part of the deposit was ever burned (the part is `burning` or later).
+    /// The result says which route stands and what happened.
+    pub fn fix_deposit_route(
+        &self,
+        chain: &str,
+        deposit_key: &str,
+        token_address: &str,
+        wanted: &DepositRoute,
+    ) -> Result<RouteFix> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.fix_deposit_route(chain, deposit_key, token_address, wanted),
+            DbInner::Postgres(p) => p.fix_deposit_route(chain, deposit_key, token_address, wanted),
+        }
+    }
+
+    pub fn get_sender_verdict(
+        &self,
+        chain: &str,
+        deposit_key: &str,
+    ) -> Result<Option<SenderVerdict>> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.get_sender_verdict(chain, deposit_key),
+            DbInner::Postgres(p) => p.get_sender_verdict(chain, deposit_key),
+        }
+    }
+
+    /// Stores a deposit's sender verdict, decided once (`REQ-SW-17`): a second
+    /// call changes nothing and returns the verdict that stands.
+    pub fn record_sender_verdict(
+        &self,
+        chain: &str,
+        deposit_key: &str,
+        verdict: SenderVerdict,
+    ) -> Result<SenderVerdict> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.record_sender_verdict(chain, deposit_key, verdict),
+            DbInner::Postgres(p) => p.record_sender_verdict(chain, deposit_key, verdict),
+        }
+    }
+
+    /// Records a part (`burning`) with its burn intent and the destination head,
+    /// before the burn is signed.
+    pub fn create_cctp_part(&self, new: &NewCctpPart) -> Result<i64> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.create_cctp_part(new),
+            DbInner::Postgres(p) => p.create_cctp_part(new),
+        }
+    }
+
+    pub fn get_cctp_part(&self, id: i64) -> Result<Option<CctpPart>> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.get_cctp_part(id),
+            DbInner::Postgres(p) => p.get_cctp_part(id),
+        }
+    }
+
+    /// Every part of a deposit (any state), oldest first.
+    pub fn cctp_parts_for_deposit(&self, chain: &str, deposit_key: &str) -> Result<Vec<CctpPart>> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.cctp_parts_for_deposit(chain, deposit_key),
+            DbInner::Postgres(p) => p.cctp_parts_for_deposit(chain, deposit_key),
+        }
+    }
+
+    /// Parts of a source network in one state, oldest first.
+    pub fn cctp_parts_in_state(&self, chain: &str, state: PartState) -> Result<Vec<CctpPart>> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.cctp_parts_in_state(chain, state),
+            DbInner::Postgres(p) => p.cctp_parts_in_state(chain, state),
+        }
+    }
+
+    /// `burning` -> `burned`: the burn is accepted. False when the part is not `burning`.
+    pub fn mark_cctp_part_burned(&self, id: i64, burn: &BurnRecord) -> Result<bool> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.mark_cctp_part_burned(id, burn),
+            DbInner::Postgres(p) => p.mark_cctp_part_burned(id, burn),
+        }
+    }
+
+    /// `burning` -> `abandoned`: the burn never happened. False when the part is not `burning`.
+    pub fn abandon_cctp_part(&self, id: i64) -> Result<bool> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.abandon_cctp_part(id),
+            DbInner::Postgres(p) => p.abandon_cctp_part(id),
+        }
+    }
+
+    /// `burned` -> `attested`, or a re-attestation of an `attested` part, which
+    /// replaces its message and attestation and is counted. False from any other state.
+    pub fn record_cctp_attestation(
+        &self,
+        id: i64,
+        attestation: &AttestationRecord,
+    ) -> Result<bool> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.record_cctp_attestation(id, attestation),
+            DbInner::Postgres(p) => p.record_cctp_attestation(id, attestation),
+        }
+    }
+
+    /// `attested` -> `minted`: the mint passed, with its coordinate. False from any other state.
+    pub fn record_cctp_mint(&self, id: i64, mint: &MintRecord) -> Result<bool> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.record_cctp_mint(id, mint),
+            DbInner::Postgres(p) => p.record_cctp_mint(id, mint),
+        }
+    }
+
+    /// Deposits routed to a `cctp_burn` target that are unsettled and committed
+    /// (`REQ-SW-19`): a part `burning`, burned or attested, or minted with the
+    /// deposit not yet swept. Optionally for one network and token.
+    pub fn committed_cctp_deposits(
+        &self,
+        chain: Option<&str>,
+        token_address: Option<&str>,
+    ) -> Result<Vec<CommittedDeposit>> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.committed_cctp_deposits(chain, token_address),
+            DbInner::Postgres(p) => p.committed_cctp_deposits(chain, token_address),
+        }
+    }
+
+    /// Records a relay intent (`pending`) before it is signed. The store refuses a
+    /// second open one on the destination.
+    pub fn create_cctp_relay_intent(&self, new: &NewRelayIntent) -> Result<i64> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.create_cctp_relay_intent(new),
+            DbInner::Postgres(p) => p.create_cctp_relay_intent(new),
+        }
+    }
+
+    pub fn set_cctp_relay_intent_signed(&self, id: i64, nonce: u64, tx: &IntentTx) -> Result<()> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.set_cctp_relay_intent_signed(id, nonce, tx),
+            DbInner::Postgres(p) => p.set_cctp_relay_intent_signed(id, nonce, tx),
+        }
+    }
+
+    /// Closes an open (`pending` or `review_gone`) relay intent in a final state.
+    /// False when it was not open.
+    pub fn close_cctp_relay_intent(&self, id: i64, state: &str) -> Result<bool> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.close_cctp_relay_intent(id, state),
+            DbInner::Postgres(p) => p.close_cctp_relay_intent(id, state),
+        }
+    }
+
+    pub fn open_cctp_relay_intent(&self, chain: &str) -> Result<Option<RelayIntent>> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.open_cctp_relay_intent(chain),
+            DbInner::Postgres(p) => p.open_cctp_relay_intent(chain),
+        }
+    }
+
+    pub fn cctp_relay_intents_for_part(&self, part_id: i64) -> Result<Vec<RelayIntent>> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.cctp_relay_intents_for_part(part_id),
+            DbInner::Postgres(p) => p.cctp_relay_intents_for_part(part_id),
         }
     }
 

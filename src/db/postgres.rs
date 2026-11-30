@@ -18,6 +18,9 @@ use postgres_openssl::MakeTlsConnector;
 use r2d2_postgres::PostgresConnectionManager;
 use std::time::Duration;
 
+#[path = "postgres_cctp.rs"]
+mod cctp_store;
+
 /// Bundled AWS RDS CA chain (decision D5 from eng review — wallet service,
 /// verify the server identity, not just encrypt). Downloaded from
 /// `https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem`.
