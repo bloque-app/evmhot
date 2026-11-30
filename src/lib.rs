@@ -49,7 +49,7 @@ use faucet::Faucet;
 use monitor::Monitor;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use sweeper::{relay_destinations, Relayer, RetryGate, Sweeper};
+use sweeper::{check_relayer_mnemonics, relay_destinations, Relayer, RetryGate, Sweeper};
 use traits::Service;
 use wallet::Wallet;
 use webhook::{WebhookDeliverer, WebhookRetryService};
@@ -351,6 +351,10 @@ impl HotWalletService {
         let chains_for_check = config.chains.clone();
         db.blocking(move |db| crate::cctp_routes::refuse_config_change(db, &chains_for_check))
             .await?;
+
+        // REQ-KY-2, REQ-KY-5: a relayer must not be a deposit address. Checked
+        // only when a `cctp_burn` destination makes one.
+        check_relayer_mnemonics(&config.chains, &config.mnemonic, &config.faucet_mnemonic)?;
 
         let wallet = Wallet::new(config.mnemonic.clone());
 

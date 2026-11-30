@@ -255,7 +255,7 @@ One process. For each configured network it runs a **monitor** and a **sweeper**
   the deposits in one transaction, together with that address and token's `balance_shortfall` deposits
   (`review_self_resolved`, only when the receipt matches), and an operator retry is refused meanwhile. A sweep unmined with its nonce
   free raises `sweep_stuck` once after 30 minutes.
-  Only an intent never signed is dropped. **(built for relays, F-005 T-005-09, except `sweep_stuck` and the 5,000-block watch after review; amendment 0008)** The same rules hold for the relayer's relay intents (`REQ-SW-18`).
+  Only an intent never signed is dropped. **(built for relays, F-005 T-005-09, except the 5,000-block watch after review; amendment 0008)** The same rules hold for the relayer's relay intents (`REQ-SW-18`).
 - `REQ-SW-14` A deposit enters `needs_review`, and is not swept until an operator releases it, when its sweep's
   receipt holds no matching `Transfer` or a different amount, or its nonce was used by another transaction
   (`sweep_review`); when, for a `REQ-SW-12` or `REQ-SW-15` target, the address holds less than the live deposits owe
