@@ -89,12 +89,12 @@ impl World {
         else {
             panic!("pending");
         };
-        let m = &m[0];
+        let c = m[0].complete.as_ref().expect("complete");
         (
-            m.message.clone(),
-            m.attestation.clone().expect("complete"),
-            m.nonce.unwrap(),
-            m.expiration_block.unwrap(),
+            c.message.clone(),
+            c.attestation.clone(),
+            c.nonce,
+            c.expiration_block.unwrap(),
         )
     }
 
@@ -554,7 +554,9 @@ async fn req_sw_18_a_message_past_its_expiration_block_reverts_until_reattested(
 
     // Re-attest: the same nonce, a new expiry, a new attestation.
     let r = w.iris.reattest(nonce).await.unwrap();
-    assert_eq!(r.nonce, nonce);
+    assert!(r.is_for(nonce));
+    // Asynchronous: the request is only confirmed; nothing changes until the next GET.
+    assert_eq!(w.iris.attested(burn, 0).unwrap().0, msg);
     let (msg2, att2, nonce2, exp2) = w.attest(burn).await;
     assert_eq!(nonce2, nonce);
     assert!(exp2 > exp);
@@ -740,7 +742,11 @@ async fn req_sw_18_the_stub_answers_each_mode() {
         iris.messages(6, burn).await.unwrap(),
         MessagesAnswer::Pending
     );
-    assert_eq!(iris.http_get_messages(6, burn).0, 404);
+    // Circle's documented error body.
+    assert_eq!(
+        iris.http_get_messages(6, burn),
+        (404, r#"{"code":404,"message":"Not found."}"#.into())
+    );
 
     iris.set_mode(IrisMode::EmptyList);
     assert_eq!(
@@ -770,7 +776,7 @@ async fn req_sw_18_the_stub_answers_each_mode() {
         panic!("expected a message");
     };
     assert_eq!(m[0].status, AttestationStatus::PendingConfirmations);
-    assert_eq!(m[0].attestation, None);
+    assert_eq!(m[0].complete, None);
     assert_eq!(m[0].delay_reason.as_deref(), Some("insufficient_fee"));
 
     iris.set_delay_reason(None);
@@ -780,11 +786,11 @@ async fn req_sw_18_the_stub_answers_each_mode() {
     };
     assert_eq!(m.len(), 1);
     assert_eq!(m[0].status, AttestationStatus::Complete);
-    assert!(m[0].attestation.is_some());
-    assert!(m[0].nonce.is_some());
+    let c = m[0].complete.as_ref().unwrap();
+    assert_ne!(c.nonce, B256::ZERO);
     assert_eq!(m[0].delay_reason, None);
-    assert_eq!(m[0].mint_tx_hash, None, "not minted yet");
-    assert!(m[0].expiration_block.unwrap() > 100);
+    assert_eq!(m[0].destination_mint_tx_hash, None, "not minted yet");
+    assert!(c.expiration_block.unwrap() > 100);
     // Stable across polls: the same nonce, the same attestation.
     let MessagesAnswer::Messages(again) = iris.messages(6, burn).await.unwrap() else {
         panic!();
@@ -806,13 +812,13 @@ async fn req_sw_18_the_stub_reports_the_mint_transaction_once_minted() {
     let MessagesAnswer::Messages(got) = w.iris.messages(6, burn).await.unwrap() else {
         panic!();
     };
-    assert_eq!(got[0].mint_tx_hash, Some(relay));
+    assert_eq!(got[0].destination_mint_tx_hash, Some(relay));
     // Switched off, it says nothing (the plan's "when it reports one").
     w.iris.set_report_mint_tx(false);
     let MessagesAnswer::Messages(got) = w.iris.messages(6, burn).await.unwrap() else {
         panic!();
     };
-    assert_eq!(got[0].mint_tx_hash, None);
+    assert_eq!(got[0].destination_mint_tx_hash, None);
 }
 
 #[tokio::test]
@@ -891,29 +897,74 @@ async fn req_sw_16_a_reorg_removes_a_burn_and_a_rebroadcast_mines_it_again() {
 
 #[test]
 fn req_sw_16_a_reorg_can_turn_a_reverted_burn_into_a_success() {
+    // The burn's outcome depends on chain state, not on a switch: its sender
+    // holds nothing in the first ordering, and is funded first in the second.
     let w = World::new();
-    w.src.lock().unwrap().burn_reverts = true;
-    let burn = w.burn(ONE_USDC);
-    let (b1, h1) = {
+    let rich = w.user;
+    let poor = Address::repeat_byte(0xd2);
+    let (token, messenger) = {
         let s = w.src.lock().unwrap();
-        assert_eq!(s.tx_success(burn), Some(false));
-        assert_eq!(s.receipt_json(burn)["status"], "0x0");
-        s.tx_block(burn).unwrap()
+        (s.dep.token, s.dep.messenger)
     };
-    // The chain the reverted block sat on is replaced by one where it succeeds.
+    let burn_call = ITokenMessengerV2::depositForBurnCall {
+        amount: U256::from(ONE_USDC),
+        destinationDomain: DEST_DOMAIN,
+        mintRecipient: address_to_bytes32(w.recipient),
+        burnToken: token,
+        destinationCaller: B256::ZERO,
+        maxFee: U256::ZERO,
+        minFinalityThreshold: 2000,
+    }
+    .abi_encode();
     let mut s = w.src.lock().unwrap();
-    s.burn_reverts = false;
-    s.reorg(1, ReorgMode::Requeue);
-    assert!(!s.is_mined(burn), "not mined until the next block");
+    // `poor` approved the messenger earlier but holds no tokens.
+    s.inject(
+        poor,
+        token,
+        IErc20::approveCall {
+            spender: messenger,
+            value: U256::MAX,
+        }
+        .abi_encode(),
+    );
+    s.mine();
+    // First ordering: the burn is mined, then the funding.
+    let burn = s.inject(poor, messenger, burn_call);
+    s.mine();
+    let fund = s.inject(
+        rich,
+        token,
+        IErc20::transferCall {
+            to: poor,
+            value: U256::from(2 * ONE_USDC),
+        }
+        .abi_encode(),
+    );
+    s.mine();
+    assert_eq!(s.tx_success(burn), Some(false));
+    assert!(s.tx_revert_reason(burn).unwrap().contains("balance"));
+    assert_eq!(s.receipt_json(burn)["status"], "0x0");
+    assert_eq!(s.tx_success(fund), Some(true));
+    let (b1, h1) = s.tx_block(burn).unwrap();
+
+    // The competing chain saw the funding first, in the same block as the burn.
+    s.reorg(2, ReorgMode::Requeue);
+    s.prioritize(fund);
     s.mine();
     let (b2, h2) = s.tx_block(burn).unwrap();
-    assert_eq!(b1, b2);
-    assert_ne!(h1, h2);
-    assert_eq!(s.tx_success(burn), Some(true));
+    assert_eq!(b1, b2, "the same height");
+    assert_ne!(h1, h2, "a new block");
+    assert_eq!(s.tx_success(fund), Some(true));
+    assert_eq!(s.tx_success(burn), Some(true), "now it succeeds");
     let r = s.receipt_json(burn);
     assert_eq!(r["status"], "0x1");
     assert_eq!(r["blockHash"], h2.to_string());
-    assert_eq!(s.token_balance(w.user), U256::from(99 * ONE_USDC));
+    assert_eq!(s.token_balance(poor), U256::from(ONE_USDC));
+    assert_eq!(
+        s.nonce_of(poor),
+        2,
+        "approve and burn: one nonce each, once"
+    );
 }
 
 #[tokio::test]
@@ -1205,4 +1256,169 @@ async fn req_sw_18_logs_receipts_and_blocks_read_through_alloys_provider() {
         .unwrap()
         .unwrap();
     assert_eq!(blk.header.hash, Some(w.dst.lock().unwrap().head_hash()));
+}
+
+// ---------------------------------------------------------------------------
+// The API reference's pending answer, reattest and the contracts' strictness.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn req_sw_18_a_pending_answer_has_no_message_no_nonce_and_assigns_none() {
+    let w = World::new();
+    w.iris.set_mode(IrisMode::PendingConfirmations);
+    let burn = w.burn(ONE_USDC);
+    // The wire answer is what Circle sends while the attestation is unavailable.
+    let (status, body) = w.iris.http_get_messages(SOURCE_DOMAIN, burn);
+    assert_eq!(status, 200);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["sourceTxHash"], burn.to_string());
+    let m = &v["messages"][0];
+    assert_eq!(m["message"], "0x");
+    assert_eq!(m["attestation"], "PENDING");
+    assert_eq!(m["status"], "pending_confirmations");
+    assert!(m["decodedMessage"].is_null(), "no nonce, no fee, no expiry");
+    // The parser yields nothing a relayer could mistake for a nonce.
+    let MessagesAnswer::Messages(got) = w.iris.messages(SOURCE_DOMAIN, burn).await.unwrap() else {
+        panic!("a pending message");
+    };
+    assert_eq!(got[0].complete, None);
+    // And nothing was assigned: only completing the attestation does that.
+    assert!(w.iris.attested(burn, 0).is_none());
+    w.iris.set_mode(IrisMode::Complete);
+    let (_, _, nonce, _) = w.attest(burn).await;
+    assert_ne!(nonce, B256::ZERO);
+    assert!(w.iris.attested(burn, 0).is_some());
+    // usedNonces(0) reads used on the destination, which is why a zero must never be taken.
+    let transmitter = w.dst.lock().unwrap().dep.transmitter;
+    let used0 = eth_call(
+        &w.dst,
+        transmitter,
+        IMessageTransmitterV2::usedNoncesCall { nonce: B256::ZERO }.abi_encode(),
+    );
+    assert_eq!(
+        U256::abi_decode(&used0.unwrap(), true).unwrap(),
+        U256::from(1u8),
+        "usedNonces[0] is set at initialisation"
+    );
+}
+
+#[tokio::test]
+async fn req_sw_18_the_stub_attests_only_after_its_finality_delay() {
+    let w = World::new();
+    w.iris.set_finality_delay_blocks(3);
+    let burn = w.burn(ONE_USDC);
+    let pending = |g: MessagesAnswer| match g {
+        MessagesAnswer::Messages(m) => m[0].complete.is_none(),
+        MessagesAnswer::Pending => true,
+    };
+    assert!(pending(w.iris.messages(SOURCE_DOMAIN, burn).await.unwrap()));
+    w.src.lock().unwrap().advance(2);
+    assert!(pending(w.iris.messages(SOURCE_DOMAIN, burn).await.unwrap()));
+    w.src.lock().unwrap().advance(1);
+    let (_, _, nonce, _) = w.attest(burn).await;
+    assert_ne!(nonce, B256::ZERO);
+}
+
+#[tokio::test]
+async fn req_sw_18_reattest_of_a_finalized_unexpired_message_is_refused_with_circles_body() {
+    let w = World::new();
+    w.iris.set_expiry_blocks(100);
+    let burn = w.burn(ONE_USDC);
+    let (_, _, nonce, exp) = w.attest(burn).await;
+    assert!(exp > w.dst.lock().unwrap().head() + 1, "not expired");
+    assert_eq!(
+        w.iris.http_reattest(nonce),
+        (400, r#"{"code":400,"message":"Bad request."}"#.into())
+    );
+    assert!(matches!(
+        w.iris.reattest(nonce).await.unwrap_err(),
+        AttestationError::Status(400, _)
+    ));
+    // An unknown nonce is a 404 in the same shape.
+    assert_eq!(
+        w.iris.http_reattest(B256::repeat_byte(5)),
+        (404, r#"{"code":404,"message":"Not found."}"#.into())
+    );
+    // Nothing was queued: the message is as it was.
+    let (_, _, _, exp2) = w.attest(burn).await;
+    assert_eq!(exp, exp2);
+}
+
+#[tokio::test]
+async fn req_sw_18_reattest_finalizes_a_pre_finality_message_on_the_next_get() {
+    let w = World::new();
+    let burn = w.burn_with(ONE_USDC, 0, 1000); // a fast, pre-finality burn
+    let (msg, att, nonce, _) = w.attest(burn).await;
+    assert_eq!(
+        MessageV2::decode(&msg).unwrap().finality_threshold_executed,
+        1000
+    );
+    // Circle's example answers with a decimal nonce; the caller compares it.
+    w.iris.set_reattest_nonce_decimal(true);
+    let (status, body) = w.iris.http_reattest(nonce);
+    assert_eq!(status, 200);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        v["message"],
+        "Re-attestation successfully requested for nonce."
+    );
+    assert!(v["nonce"]
+        .as_str()
+        .unwrap()
+        .chars()
+        .all(|c| c.is_ascii_digit()));
+    assert!(w.iris.reattest(nonce).await.unwrap().is_for(nonce));
+    // The next GET shows the finalized message with a new attestation.
+    let (msg2, att2, nonce2, _) = w.attest(burn).await;
+    assert_eq!(nonce2, nonce);
+    assert_eq!(
+        MessageV2::decode(&msg2)
+            .unwrap()
+            .finality_threshold_executed,
+        2000
+    );
+    assert_ne!(att2, att);
+    // Now finalized and unexpired, a further request is refused.
+    assert!(w.iris.reattest(nonce).await.is_err());
+    assert!(w.dst_ok(w.relay(w.relayer, &msg2, &att2)));
+}
+
+#[tokio::test]
+async fn req_sw_18_a_mint_to_the_zero_address_reverts() {
+    let w = World::new();
+    // A burn whose mint recipient is the zero address would be refused on the
+    // source ("Mint recipient must be nonzero"), so build the message by hand
+    // on the destination, as a hostile source could not.
+    let burn = w.burn(ONE_USDC);
+    let (msg, _, _, _) = w.attest(burn).await;
+    let mut m = MessageV2::decode(&msg).unwrap();
+    let mut b = BurnMessageV2::decode(&m.body).unwrap();
+    b.mint_recipient = address_to_bytes32(Address::ZERO);
+    m.body = Bytes::from(b.encode());
+    let bytes = Bytes::from(m.encode());
+    let r = w.relay(w.relayer, &bytes, &fake_attestation(&bytes));
+    assert_eq!(w.dst_reason(r), "FiatToken: mint to the zero address");
+    assert!(
+        !w.dst.lock().unwrap().used_nonce(m.nonce),
+        "the nonce is not spent"
+    );
+}
+
+#[test]
+fn req_sw_16_the_min_fee_switch_affects_the_read_and_not_the_burn() {
+    let w = World::new();
+    w.src.lock().unwrap().min_fee_reverts = true;
+    // depositForBurn does not call getMinFeeAmount, so it still works.
+    let burn = w.burn(ONE_USDC);
+    assert_eq!(w.src.lock().unwrap().tx_success(burn), Some(true));
+    let ms = w.src.lock().unwrap().dep.messenger;
+    assert!(eth_call(
+        &w.src,
+        ms,
+        ITokenMessengerV2::getMinFeeAmountCall {
+            amount: U256::from(ONE_USDC)
+        }
+        .abi_encode()
+    )
+    .is_err());
 }

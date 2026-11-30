@@ -204,7 +204,8 @@ pub struct CctpChain {
     pub min_fee: U256,
     /// Every `depositForBurn` reverts.
     pub burn_reverts: bool,
-    /// `getMinFeeAmount` reverts (a messenger without a fee switch).
+    /// The `getMinFeeAmount` read reverts (a messenger without a fee switch).
+    /// `depositForBurn` does not call it, so burns are unaffected.
     pub min_fee_reverts: bool,
     /// Every `receiveMessage` reverts.
     pub receive_reverts_all: bool,
@@ -554,6 +555,15 @@ impl CctpChain {
         number
     }
 
+    /// Puts a pooled transaction first, as on a competing chain that saw it
+    /// earlier (for reorganisations that change the order).
+    pub fn prioritize(&mut self, hash: B256) {
+        if let Some(i) = self.pending.iter().position(|p| p.hash == hash) {
+            let p = self.pending.remove(i);
+            self.pending.insert(0, p);
+        }
+    }
+
     /// `n` blocks, each mining what is ready (empty ones, mostly): moves the head.
     pub fn advance(&mut self, n: u64) {
         for _ in 0..n {
@@ -736,7 +746,17 @@ impl CctpChain {
         Ok(())
     }
 
-    fn token_mint(&self, st: &mut State, to: Address, amount: U256, logs: &mut Vec<RawLog>) {
+    fn token_mint(
+        &self,
+        st: &mut State,
+        to: Address,
+        amount: U256,
+        logs: &mut Vec<RawLog>,
+    ) -> Result<(), Revert> {
+        // FiatToken refuses to mint to the zero address.
+        if to == Address::ZERO {
+            return Err("FiatToken: mint to the zero address".into());
+        }
         *st.bal.entry(to).or_default() += amount;
         st.supply += amount;
         let tok = self.dep.token;
@@ -757,6 +777,7 @@ impl CctpChain {
                 value: amount,
             },
         ));
+        Ok(())
     }
 
     fn token_burn(&self, st: &mut State, amount: U256, logs: &mut Vec<RawLog>) {
@@ -783,6 +804,17 @@ impl CctpChain {
         ));
     }
 
+    /// `_calcMinFeeAmount`, as `depositForBurn` uses it: no read, no switch.
+    fn calc_min_fee(&self, amount: U256) -> U256 {
+        let m = amount * self.min_fee / U256::from(MIN_FEE_MULTIPLIER);
+        if m.is_zero() {
+            U256::from(1u8)
+        } else {
+            m
+        }
+    }
+
+    /// The external read `getMinFeeAmount`. `min_fee_reverts` affects only this.
     fn min_fee_amount(&self, amount: U256) -> Result<U256, Revert> {
         if self.min_fee_reverts {
             return Err("execution reverted".into());
@@ -793,8 +825,7 @@ impl CctpChain {
         if amount <= U256::from(1u8) {
             return Err("Amount too low".into());
         }
-        let m = amount * self.min_fee / U256::from(MIN_FEE_MULTIPLIER);
-        Ok(if m.is_zero() { U256::from(1u8) } else { m })
+        Ok(self.calc_min_fee(amount))
     }
 
     fn messenger_call(
@@ -879,7 +910,7 @@ impl CctpChain {
         if max_fee >= amount {
             return Err("Max fee must be less than amount".into());
         }
-        if !self.min_fee.is_zero() && max_fee < self.min_fee_amount(amount)? {
+        if !self.min_fee.is_zero() && max_fee < self.calc_min_fee(amount) {
             return Err("Insufficient max fee".into());
         }
         let dest_messenger = self
@@ -977,7 +1008,9 @@ impl CctpChain {
             Ok(true.abi_encode())
         } else if sel_is::<T::usedNoncesCall>(input) {
             let c = T::usedNoncesCall::abi_decode(input, true).map_err(|e| e.to_string())?;
-            Ok(U256::from(u8::from(st.used_nonces.contains_key(&c.nonce))).abi_encode())
+            // `usedNonces[bytes32(0)]` is set at initialisation.
+            let used = c.nonce.is_zero() || st.used_nonces.contains_key(&c.nonce);
+            Ok(U256::from(u8::from(used)).abi_encode())
         } else if sel_is::<T::localDomainCall>(input) {
             Ok(self.local_domain.abi_encode())
         } else if sel_is::<T::versionCall>(input) {
@@ -1053,9 +1086,9 @@ impl CctpChain {
         if local_token != self.dep.token {
             return Err("Mint token not supported".into());
         }
-        self.token_mint(st, recipient, b.amount - fee, logs);
+        self.token_mint(st, recipient, b.amount - fee, logs)?;
         if !fee.is_zero() {
-            self.token_mint(st, self.dep.fee_recipient, fee, logs);
+            self.token_mint(st, self.dep.fee_recipient, fee, logs)?;
         }
         logs.push(RawLog::of(
             self.dep.messenger,
@@ -1427,17 +1460,20 @@ pub async fn serve_endpoint(chain: SharedCctp, overrides: SharedEndpoint) -> Moc
 /// How the stub answers `GET /v2/messages/{domain}?transactionHash=`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IrisMode {
-    /// Not found: pending as a 404.
+    /// Not found: pending as a 404, `{"code": 404, "message": "Not found."}`
+    /// (documented by Circle).
     NotFound,
-    /// Pending as `{"messages": []}`.
+    /// Pending as `{"messages": []}`. UNVERIFIED: whether the real API ever
+    /// answers this way.
     EmptyList,
-    /// 429.
+    /// 429. UNVERIFIED: Circle documents no 429, so the body is invented.
     RateLimited,
-    /// 500.
+    /// 500. UNVERIFIED body.
     ServerError,
-    /// Known but not attested: `attestation: "PENDING"`, `pending_confirmations`.
+    /// Known but not attested: `message: "0x"`, `attestation: "PENDING"`,
+    /// `pending_confirmations`, no decoded message (documented).
     PendingConfirmations,
-    /// Attested.
+    /// Attested, once the finality delay (if any) has passed.
     Complete,
 }
 
@@ -1450,17 +1486,33 @@ struct Attested {
     event_nonce: u64,
 }
 
+/// A re-attestation accepted by the `POST`, applied by the next `GET`.
+#[derive(Clone, Debug)]
+struct QueuedReattest {
+    nonce: B256,
+    /// Set the message to finalized (2000).
+    finalize: bool,
+    /// A new `expirationBlock`, for an expired message.
+    new_expiration: Option<u64>,
+}
+
 struct IrisInner {
     mode: IrisMode,
     per_tx: HashMap<B256, IrisMode>,
     /// Blocks after the destination's head at which a message expires; 0 means
     /// `expirationBlock` 0 (never).
     expiry_blocks: u64,
+    /// A burn is attested only this many source blocks after its own.
+    finality_delay_blocks: u64,
     delay_reason: Option<String>,
     report_mint_tx: bool,
     reattest_supported: bool,
+    /// Answer a re-attestation with the nonce in decimal (Circle's example) rather than hex.
+    reattest_nonce_decimal: bool,
     fee_executed: U256,
+    /// Filled when the stub completes the attestation, never before.
     attested: HashMap<B256, Vec<Attested>>,
+    reattest_queue: Vec<QueuedReattest>,
     requests: Vec<String>,
 }
 
@@ -1469,6 +1521,17 @@ pub struct IrisStub {
     source: SharedCctp,
     dest: SharedCctp,
     inner: Mutex<IrisInner>,
+}
+
+/// Circle's documented error body: `{"code": n, "message": ...}`.
+fn error_body(code: u16) -> (u16, String) {
+    let message = match code {
+        400 => "Bad request.",
+        404 => "Not found.",
+        429 => "Too many requests.", // UNVERIFIED
+        _ => "Internal error.",      // UNVERIFIED
+    };
+    (code, json!({"code": code, "message": message}).to_string())
 }
 
 impl IrisStub {
@@ -1480,11 +1543,14 @@ impl IrisStub {
                 mode: IrisMode::Complete,
                 per_tx: HashMap::new(),
                 expiry_blocks: 0,
+                finality_delay_blocks: 0,
                 delay_reason: None,
                 report_mint_tx: false,
                 reattest_supported: true,
+                reattest_nonce_decimal: false,
                 fee_executed: U256::ZERO,
                 attested: HashMap::new(),
+                reattest_queue: vec![],
                 requests: vec![],
             }),
         })
@@ -1499,23 +1565,34 @@ impl IrisStub {
     }
 
     /// `expirationBlock = destination head + blocks` when a message is
-    /// attested or re-attested; 0 for no expiry (the default).
+    /// attested; 0 for no expiry (the default).
     pub fn set_expiry_blocks(&self, blocks: u64) {
         self.inner.lock().unwrap().expiry_blocks = blocks;
+    }
+
+    /// The stub attests a burn only once the source head is `blocks` past the
+    /// burn's block; until then the answer is `pending_confirmations`.
+    pub fn set_finality_delay_blocks(&self, blocks: u64) {
+        self.inner.lock().unwrap().finality_delay_blocks = blocks;
     }
 
     pub fn set_delay_reason(&self, reason: Option<&str>) {
         self.inner.lock().unwrap().delay_reason = reason.map(str::to_string);
     }
 
-    /// Report the mint transaction (ASSUMED field `mintTxHash`) once minted.
+    /// Report `destinationMintTxHash` (verified field) once minted.
     pub fn set_report_mint_tx(&self, on: bool) {
         self.inner.lock().unwrap().report_mint_tx = on;
     }
 
-    /// Whether `POST /v2/reattest` works (an unverified point of `plan.md`).
+    /// Whether `POST /v2/reattest` works at all.
     pub fn set_reattest_supported(&self, on: bool) {
         self.inner.lock().unwrap().reattest_supported = on;
+    }
+
+    /// Answer re-attestations with a decimal nonce, as Circle's example does.
+    pub fn set_reattest_nonce_decimal(&self, on: bool) {
+        self.inner.lock().unwrap().reattest_nonce_decimal = on;
     }
 
     /// The `feeExecuted` the attester writes into new attestations.
@@ -1552,7 +1629,9 @@ impl IrisStub {
         }
     }
 
-    /// The attester's work on one raw message from the source chain.
+    /// The attester's work on one raw message from the source chain: the
+    /// nonce, the finality executed, the fee and the expiry are filled in here
+    /// and nowhere earlier.
     fn attest(&self, g: &IrisInner, tx: B256, idx: usize, raw: &[u8]) -> Attested {
         let mut m = MessageV2::decode(raw).expect("the fake chain's message");
         let mut d = b"fake-iris-nonce".to_vec();
@@ -1579,27 +1658,41 @@ impl IrisStub {
         }
     }
 
-    fn message_json(&self, g: &IrisInner, a: &Attested, complete: bool) -> Value {
+    /// What Circle sends while the attestation is unavailable: an empty
+    /// message, `PENDING`, no decoded message.
+    fn pending_json(&self, g: &IrisInner, idx: usize) -> Value {
+        json!({
+            "message": "0x",
+            "attestation": "PENDING",
+            "eventNonce": (9000 + idx as u64).to_string(),
+            "cctpVersion": 2,
+            "status": "pending_confirmations",
+            "decodedMessage": null,
+            "delayReason": g.delay_reason,
+        })
+    }
+
+    fn complete_json(&self, g: &IrisInner, a: &Attested) -> Value {
         let m = MessageV2::decode(&a.message).unwrap();
         let b = BurnMessageV2::decode(&m.body).unwrap();
-        let mint_tx = if complete && g.report_mint_tx {
+        let mint_tx = if g.report_mint_tx {
             self.dest.lock().unwrap().mint_tx(a.nonce)
         } else {
             None
         };
         let mut v = json!({
             "message": Bytes::from(a.message.clone()).to_string(),
-            "attestation": if complete { a.attestation.to_string() } else { "PENDING".to_string() },
+            "attestation": a.attestation.to_string(),
             "eventNonce": a.event_nonce.to_string(),
             "cctpVersion": 2,
-            "status": if complete { "complete" } else { "pending_confirmations" },
+            "status": "complete",
             "decodedMessage": {
                 "sourceDomain": m.source_domain.to_string(),
                 "destinationDomain": m.destination_domain.to_string(),
                 "nonce": a.nonce.to_string(),
                 "sender": bytes32_to_address(m.sender).to_string(),
                 "recipient": bytes32_to_address(m.recipient).to_string(),
-                "destinationCaller": m.destination_caller.to_string(),
+                "destinationCaller": bytes32_to_address(m.destination_caller).to_string(),
                 "minFinalityThreshold": m.min_finality_threshold.to_string(),
                 "finalityThresholdExecuted": m.finality_threshold_executed.to_string(),
                 "messageBody": m.body.to_string(),
@@ -1617,10 +1710,32 @@ impl IrisStub {
             "delayReason": g.delay_reason,
         });
         if let Some(h) = mint_tx {
-            // ASSUMED field.
-            v["mintTxHash"] = json!(h.to_string());
+            v["destinationMintTxHash"] = json!(h.to_string());
         }
         v
+    }
+
+    /// Applies the accepted re-attestations: the message is re-signed.
+    fn apply_reattests(&self, g: &mut IrisInner) {
+        let queue = std::mem::take(&mut g.reattest_queue);
+        for q in queue {
+            for list in g.attested.values_mut() {
+                for a in list.iter_mut().filter(|a| a.nonce == q.nonce) {
+                    let mut m = MessageV2::decode(&a.message).unwrap();
+                    let mut b = BurnMessageV2::decode(&m.body).unwrap();
+                    if q.finalize {
+                        m.finality_threshold_executed = FINALITY_THRESHOLD_FINALIZED;
+                    }
+                    if let Some(e) = q.new_expiration {
+                        b.expiration_block = U256::from(e);
+                        a.expiration_block = e;
+                    }
+                    m.body = Bytes::from(b.encode());
+                    a.message = m.encode();
+                    a.attestation = fake_attestation(&a.message);
+                }
+            }
+        }
     }
 
     /// `GET /v2/messages/{domain}?transactionHash=` as (status, body).
@@ -1629,77 +1744,109 @@ impl IrisStub {
         g.requests
             .push(format!("GET /v2/messages/{domain}?transactionHash={tx}"));
         let mode = g.per_tx.get(&tx).copied().unwrap_or(g.mode);
-        let not_found = (404, r#"{"error":"Message not found"}"#.to_string());
-        let raws = {
+        let (raws, burn_block, src_head) = {
             let src = self.source.lock().unwrap();
             if domain != src.local_domain {
-                return not_found;
+                return error_body(404);
             }
-            src.messages_sent(tx)
+            (
+                src.messages_sent(tx),
+                src.tx_block(tx).map(|(n, _)| n),
+                src.head(),
+            )
         };
         match mode {
-            IrisMode::NotFound => not_found,
+            IrisMode::NotFound => error_body(404),
             IrisMode::EmptyList => (200, r#"{"messages":[]}"#.to_string()),
-            IrisMode::RateLimited => (429, r#"{"error":"Too many requests"}"#.to_string()),
-            IrisMode::ServerError => (500, r#"{"error":"internal"}"#.to_string()),
+            IrisMode::RateLimited => error_body(429),
+            IrisMode::ServerError => error_body(500),
             IrisMode::PendingConfirmations | IrisMode::Complete => {
-                if raws.is_empty() {
-                    return not_found; // not indexed, or the burn left the chain
-                }
-                let complete = mode == IrisMode::Complete;
-                if !g.attested.contains_key(&tx) {
-                    let list: Vec<Attested> = raws
+                let Some(burn_block) = burn_block.filter(|_| !raws.is_empty()) else {
+                    return error_body(404); // not indexed, or the burn left the chain
+                };
+                let attested_now =
+                    mode == IrisMode::Complete && src_head >= burn_block + g.finality_delay_blocks;
+                let msgs: Vec<Value> = if attested_now {
+                    if !g.attested.contains_key(&tx) {
+                        let list: Vec<Attested> = raws
+                            .iter()
+                            .enumerate()
+                            .map(|(i, r)| self.attest(&g, tx, i, r))
+                            .collect();
+                        g.attested.insert(tx, list);
+                    }
+                    self.apply_reattests(&mut g);
+                    g.attested[&tx]
                         .iter()
-                        .enumerate()
-                        .map(|(i, r)| self.attest(&g, tx, i, r))
-                        .collect();
-                    g.attested.insert(tx, list);
-                }
-                let list = g.attested[&tx].clone();
-                let msgs: Vec<Value> = list
-                    .iter()
-                    .map(|a| self.message_json(&g, a, complete))
-                    .collect();
-                (200, json!({ "messages": msgs }).to_string())
+                        .map(|a| self.complete_json(&g, a))
+                        .collect()
+                } else {
+                    (0..raws.len()).map(|i| self.pending_json(&g, i)).collect()
+                };
+                (
+                    200,
+                    json!({"sourceTxHash": tx.to_string(), "messages": msgs}).to_string(),
+                )
             }
         }
     }
 
-    /// `POST /v2/reattest/{nonce}` as (status, body). Gives the message a new
-    /// `expirationBlock` and attestation, which the next `GET` returns.
+    /// `POST /v2/reattest/{nonce}` as (status, body). Asynchronous, as the
+    /// documented response ("requested") says: the request is queued and the
+    /// next `GET` shows the new attestation.
+    ///
+    /// Eligibility is INVENTED where Circle is silent: the message must be
+    /// pre-finality (executed below 2000) or past its `expirationBlock`;
+    /// anything else is `400 Bad request.`. Renewing the expiry of an expired
+    /// standard message is UNVERIFIED (the reviewer's reading of the page is
+    /// that only pre-finality messages are covered).
     pub fn http_reattest(&self, nonce: B256) -> (u16, String) {
         let mut g = self.inner.lock().unwrap();
         g.requests.push(format!("POST /v2/reattest/{nonce}"));
         if !g.reattest_supported {
-            return (
-                400,
-                r#"{"error":"Re-attestation not supported"}"#.to_string(),
-            );
+            return error_body(400);
         }
-        if self.dest.lock().unwrap().used_nonce(nonce) {
-            return (400, r#"{"error":"Nonce already used"}"#.to_string());
+        let (head, used) = {
+            let d = self.dest.lock().unwrap();
+            (d.head(), d.used_nonce(nonce))
+        };
+        if used {
+            return error_body(400);
         }
-        // INVENTED rule: a re-attested message always gets an expiry.
-        let expiry = self.dest.lock().unwrap().head() + g.expiry_blocks.max(1);
-        let mut found = false;
-        for list in g.attested.values_mut() {
-            for a in list.iter_mut().filter(|a| a.nonce == nonce) {
-                let mut m = MessageV2::decode(&a.message).unwrap();
-                let mut b = BurnMessageV2::decode(&m.body).unwrap();
-                b.expiration_block = U256::from(expiry);
-                m.body = Bytes::from(b.encode());
-                a.message = m.encode();
-                a.attestation = fake_attestation(&a.message);
-                a.expiration_block = expiry;
-                found = true;
-            }
+        let Some(a) = g
+            .attested
+            .values()
+            .flatten()
+            .find(|a| a.nonce == nonce)
+            .cloned()
+        else {
+            return error_body(404);
+        };
+        let m = MessageV2::decode(&a.message).unwrap();
+        let pre_finality = m.finality_threshold_executed < FINALITY_THRESHOLD_FINALIZED;
+        // Expired for a relay in the next block, as the contract judges it.
+        let expired = a.expiration_block != 0 && a.expiration_block <= head + 1;
+        if !pre_finality && !expired {
+            return error_body(400);
         }
-        if !found {
-            return (404, r#"{"error":"Nonce not found"}"#.to_string());
-        }
+        let new_expiration = expired.then(|| head + g.expiry_blocks.max(1));
+        g.reattest_queue.push(QueuedReattest {
+            nonce,
+            finalize: pre_finality,
+            new_expiration,
+        });
+        let nonce_s = if g.reattest_nonce_decimal {
+            U256::from_be_bytes(nonce.0).to_string()
+        } else {
+            nonce.to_string()
+        };
         (
             200,
-            json!({"message": "Re-attestation successful", "nonce": nonce.to_string()}).to_string(),
+            json!({
+                "message": "Re-attestation successfully requested for nonce.",
+                "nonce": nonce_s
+            })
+            .to_string(),
         )
     }
 }
@@ -1712,11 +1859,17 @@ impl AttestationApi for IrisStub {
         tx_hash: B256,
     ) -> Result<MessagesAnswer, AttestationError> {
         let (status, body) = self.http_get_messages(source_domain, tx_hash);
-        parse_messages_response(status, &body)
+        parse_messages_response(status, &body, source_domain, tx_hash)
     }
 
     async fn reattest(&self, nonce: B256) -> Result<ReattestResponse, AttestationError> {
         let (status, body) = self.http_reattest(nonce);
-        parse_reattest_response(status, &body)
+        let r = parse_reattest_response(status, &body)?;
+        if !r.is_for(nonce) {
+            return Err(AttestationError::Malformed(
+                "re-attestation answered for another nonce".into(),
+            ));
+        }
+        Ok(r)
     }
 }

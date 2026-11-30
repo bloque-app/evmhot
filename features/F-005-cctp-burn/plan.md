@@ -64,8 +64,12 @@ then a mint that evmhot relays or finds already relayed. `deposit_swept` reports
   from Circle's verified V2 source and API documentation at build time, not from this plan.
 - **Unverified points, to check before production:**
   - whether standard messages carry a non-zero `expirationBlock`;
-  - whether re-attestation applies to them;
-  - whether the API answers 404 or an empty list for a transaction it hasn't indexed;
+  - whether re-attestation applies to them: Circle's reference for `POST /v2/reattest/{nonce}` describes it as
+    re-attesting a pre-finality message as finalized, and states no other eligibility. The reviewer's reading is that
+    it does not renew the `expirationBlock` of an expired standard (2000) message, so the expiry path may have no
+    remedy but a new burn; the fake chain's stub renews it, and that is an assumption;
+  - whether the API answers 404 or an empty list for a transaction it hasn't indexed, and what a 429 looks like
+    (Circle documents only 400 and 404, each as `{code, message}`);
   - that USDC's mint emits `Transfer(0x0 → to)`.
 - **A read-only fork test** against Base and Polygon mainnet, for the call encodings and the deployed contracts'
   events.
