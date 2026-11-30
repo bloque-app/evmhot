@@ -1,5 +1,7 @@
 // Library modules
+pub mod attestation;
 pub mod cctp;
+pub mod cctp_abi;
 pub mod cctp_routes;
 pub mod config;
 pub mod db;
@@ -17,6 +19,12 @@ mod webhook;
 
 #[cfg(test)]
 mod e2e_tests;
+// Setup hooks (reorgs, endpoint overrides, funding) wait for the tasks that use them.
+#[cfg(test)]
+#[allow(dead_code)]
+mod fake_cctp;
+#[cfg(test)]
+mod fake_cctp_tests;
 #[cfg(test)]
 mod fake_chain;
 #[cfg(test)]
