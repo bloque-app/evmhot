@@ -22,11 +22,27 @@ use std::path::Path;
 /// prepare an empty scratch destination for dry runs).
 pub const POSTGRES_SCHEMA_SQL: &str = include_str!("db/postgres_schema.sql");
 
-/// Idempotent: safe to call against an already-bootstrapped database.
+/// Advisory-lock key shared by the schema bootstrap and the SQLite->Postgres
+/// bootstrap migration: two tasks briefly alive during a rolling deploy must not
+/// race either. Arbitrary but stable across deploys.
+pub(crate) const MIGRATION_LOCK_KEY: i64 = 0x65766d5f706731; // "evm_pg1" as bytes
+
+/// Idempotent: safe to call against an already-bootstrapped database, and from
+/// several connections at once. The batch runs under `pg_advisory_lock`
+/// (session-scoped, re-entrant for the same session), because concurrent
+/// `CREATE TABLE IF NOT EXISTS` and function DDL collide in the catalogs.
 pub fn ensure_postgres_schema(client: &mut Client) -> Result<()> {
     client
+        .execute("SELECT pg_advisory_lock($1)", &[&MIGRATION_LOCK_KEY])
+        .context("failed to acquire the schema advisory lock")?;
+    let result = client
         .batch_execute(POSTGRES_SCHEMA_SQL)
-        .context("failed to bootstrap Postgres schema (DDL-capable credentials required)")?;
+        .context("failed to bootstrap Postgres schema (DDL-capable credentials required)");
+    let unlock = client
+        .execute("SELECT pg_advisory_unlock($1)", &[&MIGRATION_LOCK_KEY])
+        .context("failed to release the schema advisory lock");
+    result?;
+    unlock?;
     Ok(())
 }
 
@@ -159,6 +175,10 @@ pub struct SqliteSnapshot {
     pub webhook_deliveries: Vec<WebhookDeliveryRow>,
     pub sweeps: Vec<SweepRow>,
     pub sweep_intents: Vec<SweepIntentRow>,
+    /// Rows in the `cctp_burn` tables (F-005: routes, sender verdicts, parts,
+    /// relay intents). They are not copied: a store that has used `cctp_burn`
+    /// is refused (see `assert_no_cctp_rows`).
+    pub cctp_rows: i64,
     /// Raw `state` table key/value pairs, including `next_index` and every
     /// `last_block:<chain>` cursor.
     pub state: Vec<(String, String)>,
@@ -379,12 +399,30 @@ pub fn read_sqlite_snapshot(path: &Path) -> Result<SqliteSnapshot> {
         snapshot.sweep_intents = rows.collect::<rusqlite::Result<Vec<_>>>()?;
     }
 
+    for table in CCTP_TABLES {
+        if table_exists(&conn, table)? {
+            snapshot.cctp_rows +=
+                conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
+                    r.get::<_, i64>(0)
+                })?;
+        }
+    }
+
     let mut stmt = conn.prepare("SELECT key, value FROM state")?;
     let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
     snapshot.state = rows.collect::<rusqlite::Result<Vec<_>>>()?;
 
     Ok(snapshot)
 }
+
+/// The tables V6 added for `cctp_burn` targets (amendment 0008). A source that
+/// predates them has none; a destination starts them empty.
+const CCTP_TABLES: [&str; 4] = [
+    "deposit_routes",
+    "sender_verdicts",
+    "cctp_parts",
+    "cctp_relay_intents",
+];
 
 fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
     Ok(conn.query_row(
@@ -469,7 +507,25 @@ pub fn migrate_snapshot_to_postgres(
 ) -> Result<MigrationSummary> {
     assert_source_is_non_empty(snapshot)?;
     assert_no_pending_intents(snapshot)?;
+    assert_no_cctp_rows(snapshot)?;
     migrate_after_checks(snapshot, client)
+}
+
+/// The `cctp_burn` tables (routes, sender verdicts, parts, relay intents) start
+/// empty in the destination. A source that holds rows in them has parts in flight
+/// or routes that must not be dropped, so it is refused rather than copied
+/// without them. The SQLite store was the rollback path; `cctp_burn` is not built
+/// for it to carry.
+fn assert_no_cctp_rows(snapshot: &SqliteSnapshot) -> Result<()> {
+    if snapshot.cctp_rows > 0 {
+        bail!(
+            "refusing to migrate: the source holds {} row(s) in the cctp_burn tables \
+             (deposit_routes, sender_verdicts, cctp_parts, cctp_relay_intents), which this \
+             migration does not copy; the destination would lose routes or parts in flight",
+            snapshot.cctp_rows
+        );
+    }
+    Ok(())
 }
 
 /// A sweep still in flight must be resolved before the store moves.
@@ -935,6 +991,26 @@ mod tests {
         assert!(err.contains("pending") && err.contains("0xabc"), "{err}");
         snapshot.sweep_intents[0].state = "succeeded".into();
         assert!(assert_no_pending_intents(&snapshot).is_ok());
+    }
+
+    #[test]
+    fn migration_starts_the_cctp_burn_tables_empty_and_refuses_a_source_that_used_them() {
+        let tmp = seed_sqlite_file();
+        let snapshot = read_sqlite_snapshot(tmp.path()).unwrap();
+        assert_eq!(snapshot.cctp_rows, 0);
+        assert!(assert_no_cctp_rows(&snapshot).is_ok());
+
+        let conn = RusqliteConnection::open(tmp.path()).unwrap();
+        conn.execute(
+            "INSERT INTO sender_verdicts (chain, deposit_key, verdict) VALUES ('base', '0xa:0', 'empty')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let snapshot = read_sqlite_snapshot(tmp.path()).unwrap();
+        assert_eq!(snapshot.cctp_rows, 1);
+        let err = assert_no_cctp_rows(&snapshot).unwrap_err().to_string();
+        assert!(err.contains("cctp_burn tables"), "{err}");
     }
 
     #[test]

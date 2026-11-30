@@ -18,6 +18,9 @@ use postgres_openssl::MakeTlsConnector;
 use r2d2_postgres::PostgresConnectionManager;
 use std::time::Duration;
 
+#[path = "postgres_cctp.rs"]
+mod cctp_store;
+
 /// Bundled AWS RDS CA chain (decision D5 from eng review — wallet service,
 /// verify the server identity, not just encrypt). Downloaded from
 /// `https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem`.
@@ -28,10 +31,7 @@ const RDS_CA_BUNDLE: &str = include_str!("../../certs/rds-global-bundle.pem");
 /// within one unhealthy-threshold window instead of silently serving errors.
 const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Advisory-lock key for the bootstrap migration (decision from eng review:
-/// `pg_advisory_lock` so two ECS tasks briefly alive during a rolling deploy
-/// can't race the migration). Arbitrary but stable across deploys.
-const MIGRATION_LOCK_KEY: i64 = 0x65766d5f706731; // "evm_pg1" as bytes
+use crate::sqlite_import::MIGRATION_LOCK_KEY;
 
 fn env_u32(name: &str, default: u32) -> u32 {
     std::env::var(name)

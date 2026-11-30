@@ -8,6 +8,8 @@
 - T-005-03 Fake chain: messenger, transmitter, minter, attestation and re-attestation stub.
 - T-005-04 Source leg: the on-chain allowance check, approval and burn intents, the burn receipt check, and acceptance
   at the detection height.
+  Store a route only when a sweep is actually planned, never for a deposit merely held under `others = "hold"`.
+  Call `abandon_cctp_part` when a part's deposit fails or its burn intent ends in review, so it stops counting as committed.
 - T-005-05 Parts in flight in what a deposit is owed, in the reservation and in `REQ-SW-3`; the `burned` state.
 - T-005-06 Sender check: two endpoints, one stored verdict, 7702; `contract_sender` and `sender_unchecked`.
 - T-005-07 Attestation client: timing, 404 and empty answers, the 5-minute 429 pause, re-attestation.

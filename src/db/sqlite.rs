@@ -16,6 +16,9 @@ use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[path = "sqlite_cctp.rs"]
+mod cctp_store;
+
 /// Result payload flowing back from the writer thread. Type-erased because a
 /// single command channel carries closures with heterogeneous return types.
 type WriteResult = Result<Box<dyn Any + Send>>;
@@ -302,6 +305,7 @@ pub fn migrations() -> Migrations<'static> {
         M::up(include_str!(
             "../../migrations/V5__sweep_intents_and_review.sql"
         )),
+        M::up(include_str!("../../migrations/V6__cctp_burn.sql")),
     ])
 }
 
