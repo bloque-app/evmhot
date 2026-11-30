@@ -12,11 +12,13 @@
 //! by any automatic path; only an operator's resolution (not built) may change
 //! it (INV-5).
 //!
+//! Parts not abandoned count as paid in what a deposit is owed and in the
+//! `REQ-SW-14` reservation (`remaining_owed`), `REQ-SW-3` never applies to a
+//! deposit with a part, and a deposit with nothing left to burn and its parts
+//! in flight is `burned`: out of the plan, never marked swept here, and no
+//! `deposit_swept` is sent for it (F-005 T-005-05).
+//!
 //! Left for later tasks:
-//! - T-005-05: parts in flight in what a deposit is owed in general, in the
-//!   `REQ-SW-14` reservation and in `REQ-SW-3`, and the `burned` state. Until
-//!   then a deposit whose parts cover it stays `detected` and is skipped here;
-//!   it is never marked swept and no `deposit_swept` is sent for it (INV-5).
 //! - T-005-06: the sender check (`REQ-SW-17`) before a deposit's first burn.
 //! - T-005-07 to T-005-09: attestation, the mint and the relay.
 //! - T-005-10: `deposit_swept` 1.1.0.
@@ -641,33 +643,77 @@ impl Sweeper {
             .map(|(detail, _)| detail.clone())
     }
 
+    /// Σ of the amounts of these deposits' parts not abandoned: what counts as
+    /// paid in what they are owed (`remaining_owed`).
+    pub(super) async fn parts_paid(&self, keys: &[String]) -> Result<U256> {
+        let mut paid = U256::ZERO;
+        for key in keys {
+            for part in self.live_parts(key).await? {
+                paid += U256::from_str(&part.amount)?;
+            }
+        }
+        Ok(paid)
+    }
+
+    /// A deposit's parts that are not abandoned, oldest first.
+    async fn live_parts(&self, key: &str) -> Result<Vec<CctpPart>> {
+        let (c, k) = (self.chain.name.clone(), key.to_string());
+        Ok(self
+            .db
+            .blocking(move |db| db.cctp_parts_for_deposit(&c, &k))
+            .await?
+            .into_iter()
+            .filter(|p| p.state != PartState::Abandoned)
+            .collect())
+    }
+
     /// What a deposit has committed to parts, and so what is left to burn.
     async fn committed(&self, deposit: &Erc20Deposit) -> Result<Committed> {
-        let parts = {
-            let (c, k) = (self.chain.name.clone(), deposit.key.clone());
-            self.db
-                .blocking(move |db| db.cctp_parts_for_deposit(&c, &k))
-                .await?
-        };
-        let live: Vec<&CctpPart> = parts
-            .iter()
-            .filter(|p| p.state != PartState::Abandoned)
-            .collect();
-        let mut paid = U256::ZERO;
-        for part in &live {
-            paid += U256::from_str(&part.amount)?;
-        }
-        for record in self
-            .recorded_sweeps(std::slice::from_ref(&deposit.key))
-            .await?
-        {
-            paid += U256::from_str(&record.sweep_amount)?;
-        }
+        let live = self.live_parts(&deposit.key).await?;
         Ok(Committed {
-            owed: U256::from_str(&deposit.amount)?.saturating_sub(paid),
+            owed: self.remaining_owed(std::slice::from_ref(deposit)).await?,
             next_index: live.iter().map(|p| p.part_index + 1).max().unwrap_or(0),
             has_parts: !live.is_empty(),
         })
+    }
+
+    /// Amendment 0008 A2: a deposit with nothing left to burn whose parts are
+    /// all in flight (burned or attested) or minted is `burned`. It leaves the
+    /// sweeper's plan for good: no automatic path plans it, sweeps it, or sends
+    /// `deposit_swept` for it; its mints settle it (T-005-07 to T-005-10). A
+    /// deposit with a part `burning` (its intent is open) or `landed` (an
+    /// operator's case, INV-5) is not burned. True when it was marked now.
+    pub(super) async fn mark_burned_if_covered(&self, deposit: &Erc20Deposit) -> Result<bool> {
+        let live = self.live_parts(&deposit.key).await?;
+        if live.is_empty()
+            || !live
+                .iter()
+                .all(|p| p.state.in_flight() || p.state == PartState::Minted)
+        {
+            return Ok(false);
+        }
+        if !self
+            .remaining_owed(std::slice::from_ref(deposit))
+            .await?
+            .is_zero()
+        {
+            return Ok(false);
+        }
+        let (c, k) = (self.chain.name.clone(), deposit.key.clone());
+        let marked = self
+            .db
+            .blocking(move |db| db.mark_erc20_deposit_burned(&c, &k))
+            .await?;
+        if marked {
+            info!(
+                "[{}] deposit {} is burned: {} part(s) in flight cover its {}; it waits for their mints",
+                self.chain.name,
+                deposit.key,
+                live.len(),
+                deposit.amount
+            );
+        }
+        Ok(marked)
     }
 
     /// One address's deposits of a `cctp_burn` token on the `cctp_burn` route:
@@ -716,9 +762,8 @@ impl Sweeper {
             committed.push(self.committed(deposit).await?);
         }
         if committed.iter().all(|c| c.owed.is_zero()) {
-            // TODO(T-005-05): the `burned` state. Until then a deposit whose
-            // parts cover it stays detected, is never marked swept, and sends
-            // nothing; no reads are needed for it.
+            // Nothing left to burn, and not `burned` (the partition marks those):
+            // a part is `landed` (an operator's case, INV-5). Nothing is sent.
             return Ok(Outcome::Idle);
         }
         // 3. The pre-burn reads, once per pass, and their check.
@@ -737,10 +782,9 @@ impl Sweeper {
             PreBurnVerdict::Mismatch(_) => return Ok(Outcome::Idle),
         }
 
-        // 4. The balance covers everything owed on the pair (REQ-SW-14).
-        // TODO(T-005-05): count parts in flight in the reservation of deposits
-        // waiting for a person too; for now their whole amount stays reserved,
-        // which can only over-reserve (a spurious `balance_shortfall`), never spend.
+        // 4. The balance covers everything owed on the pair (REQ-SW-14): the
+        // deposits waiting for a person are reserved for what they are still
+        // owed, their parts counted as paid.
         let blocked = {
             let (c, r, t) = (self.chain.name.clone(), reg.to_string(), token_str.clone());
             self.db
@@ -770,10 +814,9 @@ impl Sweeper {
         // 5. The oldest deposit with something left to burn: its next part.
         for (deposit, c) in live.iter().zip(&committed) {
             if c.owed.is_zero() {
-                // TODO(T-005-05): the `burned` state. Until then the deposit
-                // stays detected, is never marked swept, and sends nothing.
+                // A `landed` part covers it (see above): nothing is sent.
                 debug!(
-                    "[{}] deposit {}: nothing left to burn; its parts are in flight",
+                    "[{}] deposit {}: nothing left to burn",
                     self.chain.name, deposit.key
                 );
                 continue;

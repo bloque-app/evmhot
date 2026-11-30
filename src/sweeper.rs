@@ -386,6 +386,12 @@ impl Sweeper {
             } else {
                 (None, token_target)
             };
+            if route == Some(Route::CctpBurn) && self.mark_burned_if_covered(&deposit).await? {
+                // Amendment 0008 A2: nothing left to burn and its parts in
+                // flight: `burned`. It leaves the plan, and no `deposit_swept` is
+                // sent until every part's mint passes (T-005-07 to T-005-10).
+                continue;
+            }
             if route != Some(Route::CctpBurn) && self.deposit_has_part(&deposit.key).await? {
                 // INV-5: a deposit with a cctp_burn part (burning, or burned and
                 // not yet minted) is planned by the source leg only, whatever the
@@ -1569,7 +1575,13 @@ impl Sweeper {
             let could_have_moved = history
                 .iter()
                 .any(|(st, _)| st != "failed" && st != "dropped" && st != "closed_by_operator");
-            if token_balance.is_zero() && !owed_mode && !could_have_moved {
+            // REQ-SW-3 never applies to a deposit with a cctp_burn part in flight
+            // (REQ-SW-16): its funds left in a burn, not into nothing.
+            let mut has_parts = false;
+            for key in &keys {
+                has_parts |= self.deposit_has_part(key).await?;
+            }
+            if token_balance.is_zero() && !owed_mode && !could_have_moved && !has_parts {
                 let retry_count = {
                     let chain_name = self.chain.name.clone();
                     let key = first.key.clone();
@@ -1869,17 +1881,26 @@ impl Sweeper {
 
     /// What a group still owes: its deposits' amounts minus the sweeps already
     /// recorded for them (`per_sender` only; whole-balance sweeps use the balance).
+    ///
+    /// A `cctp_burn` part counts as paid in every state but `abandoned`
+    /// (`REQ-SW-15`, `REQ-SW-16`): burning, burned, attested, minted, and
+    /// `landed` (a burn that left the address and failed its check, INV-5). So
+    /// does it in the `REQ-SW-14` reservation, which sums this for the deposits
+    /// waiting for a person. A transfer route's deposit has no parts.
+    // T-005-08: when a minted part's mint is recorded as the deposit's sweep, the
+    // part must stop counting here, or its amount is paid twice.
     async fn remaining_owed(&self, group: &[Erc20Deposit]) -> Result<U256> {
         let keys: Vec<String> = group.iter().map(|d| d.key.clone()).collect();
         let mut owed = U256::ZERO;
         for deposit in group {
             owed += U256::from_str(&deposit.amount)?;
         }
-        let mut swept = U256::ZERO;
+        let mut paid = U256::ZERO;
         for record in self.recorded_sweeps(&keys).await? {
-            swept += U256::from_str(&record.sweep_amount)?;
+            paid += U256::from_str(&record.sweep_amount)?;
         }
-        Ok(owed.saturating_sub(swept))
+        paid += self.parts_paid(&keys).await?;
+        Ok(owed.saturating_sub(paid))
     }
 
     /// Distinct sweeps recorded against any deposit of the group.

@@ -2292,6 +2292,39 @@ impl Db {
         Ok(value.flatten())
     }
 
+    pub fn get_erc20_deposit_status(&self, chain: &str, local_key: &str) -> Result<Option<String>> {
+        let (tx_hash, log_index) = parse_local_key(local_key)?;
+        let conn = self.read.get()?;
+        Ok(conn
+            .query_row(
+                "SELECT status FROM erc20_deposits
+                 WHERE chain = ?1 AND tx_hash = ?2 AND log_index = ?3",
+                params![chain, tx_hash, log_index],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn mark_erc20_deposit_burned(&self, chain: &str, local_key: &str) -> Result<bool> {
+        let (tx_hash, log_index) = parse_local_key(local_key)?;
+        let (chain, key) = (chain.to_string(), local_key.to_string());
+        self.with_write(move |conn| {
+            let n = conn.execute(
+                "UPDATE erc20_deposits SET status = 'burned'
+                 WHERE chain = ?1 AND tx_hash = ?2 AND log_index = ?3
+                   AND status = 'detected'
+                   AND EXISTS (SELECT 1 FROM cctp_parts p
+                               WHERE p.chain = ?1 AND p.deposit_key = ?4
+                                 AND p.state IN ('burned', 'attested', 'minted'))
+                   AND NOT EXISTS (SELECT 1 FROM cctp_parts p
+                                   WHERE p.chain = ?1 AND p.deposit_key = ?4
+                                     AND p.state IN ('burning', 'landed'))",
+                params![chain, tx_hash, log_index, key],
+            )?;
+            Ok(n == 1)
+        })
+    }
+
     pub fn get_deposit_from_address(&self, chain: &str, tx_hash: &str) -> Result<Option<String>> {
         let conn = self.read.get()?;
         let value: Option<Option<String>> = conn

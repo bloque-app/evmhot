@@ -14,10 +14,11 @@
   committed. A burn whose receipt is a success but fails the check is `landed` instead: committed, never abandoned
   automatically (INV-5); only an operator's resolution, not built yet, may change it.
 - T-005-05 Parts in flight in what a deposit is owed, in the reservation and in `REQ-SW-3`; the `burned` state.
-  Until it is built, a deposit whose parts are all burned (or `landed`) stays `detected`, so it stays in the
-  sweeper's plan for its address: a whole-balance `others` sweep of the same token at that address is skipped,
-  and deposits waiting for a person (review or failed) on that pair are reserved at their whole amount. T-005-05
-  must release both.
+  Every part but an abandoned one counts as paid, `landed` included. `burned` is a stored deposit status: nothing
+  left to burn and every part burned, attested or minted. A burned deposit leaves the sweeper's plan, which
+  releases a whole-balance `others` sweep at its address; nothing but its mints moves it on (T-005-08 marks it
+  swept, and must then stop counting a minted part whose mint it records as a sweep, or that amount is paid
+  twice). A deposit whose only cover is a `landed` part stays where it is, for an operator.
 - T-005-06 Sender check: two endpoints, one stored verdict, 7702; `contract_sender` and `sender_unchecked`.
 - T-005-07 Attestation client: timing, 404 and empty answers, the 5-minute 429 pause, re-attestation.
 - T-005-08 Mint lookup and the coordinate between `MessageReceived` logs; batched relays by others.
@@ -29,4 +30,6 @@
   in `plan.md`.
 - T-005-12 Rollout gate: consumers confirm 1.1.0. Then a test deposit on Base in the test environment (the owner
   sends it), then production on the owner's yes.
-  No production configuration may carry a `cctp_burn` target until T-005-05 is merged.
+  T-005-05 is done (parts count as paid; the `burned` state), but the gate stands: no production configuration
+  may carry a `cctp_burn` target until it is passed, and the sender check, the mint and `deposit_swept` 1.1.0
+  (T-005-06 to T-005-10) come first.

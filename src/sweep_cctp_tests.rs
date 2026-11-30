@@ -177,12 +177,19 @@ allowed_token_addresses = ["{dest_token}"]
 
     /// A detected deposit of `amount` to `user`'s address, funded on chain.
     fn deposit(&self, user: &str, n: u64, amount: u128) -> String {
+        self.deposit_funded(user, n, amount, true)
+    }
+
+    /// A detected deposit, with its tokens at the address or not.
+    fn deposit_funded(&self, user: &str, n: u64, amount: u128, funded: bool) -> String {
         let to = if user == "user_1" {
             self.client
         } else {
             self.stranger
         };
-        self.src.lock().unwrap().fund_token(to, amount);
+        if funded {
+            self.src.lock().unwrap().fund_token(to, amount);
+        }
         let tx = hash32(0xd000 + n);
         assert!(self
             .db
@@ -218,6 +225,13 @@ allowed_token_addresses = ["{dest_token}"]
 
     fn nonce(&self, a: Address) -> u64 {
         self.src.lock().unwrap().nonce_of(a)
+    }
+
+    fn status(&self, key: &str) -> String {
+        self.db
+            .get_erc20_deposit_status(CHAIN, key)
+            .unwrap()
+            .expect("the deposit exists")
     }
 
     fn parts(&self, key: &str) -> Vec<crate::db::CctpPart> {
@@ -397,7 +411,9 @@ async fn req_sw_16_approve_then_burn_each_accepted_at_the_detection_height() {
         w.pass(&sweeper).await;
     }
     assert_eq!(w.nonce(w.client), 2);
-    assert_eq!(w.detected(), vec![key.clone()]);
+    // Amendment 0008 A2: nothing left to burn, its part in flight: `burned`.
+    assert_eq!(w.status(&key), "burned");
+    assert!(w.detected().is_empty());
     assert!(!w.swept_webhook(&key));
     assert_eq!(w.db.get_review_kind(CHAIN, &key).unwrap(), None);
 }
@@ -483,6 +499,7 @@ async fn req_sw_16_a_split_deposit_is_burned_in_parts() {
         w.mine();
     }
     assert_eq!(w.nonce(w.client), 4);
+    assert_eq!(w.status(&key), "burned");
     assert!(!w.swept_webhook(&key));
 }
 
@@ -1067,9 +1084,8 @@ async fn req_sw_6_a_hold_release_goes_to_each_deposits_route() {
 
 // ------------------------------------------------------------ INV-5
 
-/// INV-5 (while T-005-05 is not built): a deposit with a part is never burned
-/// again, swept or reported, under the cctp_burn target or under a
-/// configuration that would route it elsewhere.
+/// INV-5: a burned deposit is never burned again, swept or reported, under the
+/// cctp_burn target or under a configuration that would route it elsewhere.
 #[tokio::test]
 async fn inv_5_a_deposit_with_a_part_is_never_burned_twice_or_swept() {
     let w = World::new().await;
@@ -1086,6 +1102,7 @@ async fn inv_5_a_deposit_with_a_part_is_never_burned_twice_or_swept() {
     }
     assert_eq!(w.nonce(w.client), 2);
     assert_eq!(w.parts(&key).len(), 1);
+    assert_eq!(w.status(&key), "burned");
 
     // A configuration that drops the target (refused at load, REQ-SW-19) would
     // route the deposit to a plain transfer: it is still not planned.
@@ -1101,7 +1118,7 @@ async fn inv_5_a_deposit_with_a_part_is_never_burned_twice_or_swept() {
         w.mine();
     }
     assert_eq!(w.nonce(w.client), 2);
-    assert_eq!(w.detected(), vec![key.clone()]);
+    assert_eq!(w.status(&key), "burned");
     assert!(!w.swept_webhook(&key));
 }
 
@@ -1355,4 +1372,161 @@ async fn req_sw_16_approvals_that_leave_the_allowance_short_stop_after_two() {
     }
     assert_eq!(w.nonce(w.client), 2, "no third approval");
     assert!(w.parts(&key).is_empty());
+}
+
+// ------------------------------------------------------------ parts as paid (T-005-05)
+
+/// REQ-SW-3: a deposit with a cctp_burn part is never settled by the zero
+/// balance rule, even under a whole-balance target and an empty address.
+#[tokio::test]
+async fn req_sw_3_never_settles_a_deposit_with_a_part_in_flight() {
+    use crate::db::{CctpParams, NewCctpPart, NewSweepIntent};
+    let w = World::new().await;
+    // A deposit whose tokens left in a burn: the address holds none of them.
+    let key = w.deposit_funded("user_1", 1, 5 * USDC, false);
+    let token = w.token().to_string();
+    let intent =
+        w.db.create_sweep_intent(&NewSweepIntent {
+            chain: CHAIN.into(),
+            account_id: "user_1".into(),
+            address: w.client.to_string().to_lowercase(),
+            token_address: token.clone(),
+            group_key: format!("user_1|{}|cctp_burn", token.to_lowercase()),
+            keys: vec![key.clone()],
+            part_index: 0,
+            amount: (2 * USDC).to_string(),
+            target: w.messenger().to_string(),
+        })
+        .unwrap();
+    w.db.finish_sweep_intent(intent, "succeeded").unwrap();
+    let part =
+        w.db.create_cctp_part(&NewCctpPart {
+            chain: CHAIN.into(),
+            deposit_key: key.clone(),
+            part_index: 0,
+            amount: (2 * USDC).to_string(),
+            burn_intent_id: intent,
+            dest_head: 100,
+            params: CctpParams {
+                token_messenger: w.messenger().to_string(),
+                message_transmitter: "0x03".into(),
+                destination: "polygon".into(),
+                destination_token: "0x04".into(),
+                mint_recipient: w.recipient.to_string(),
+                source_domain: 6,
+                destination_domain: 7,
+                attestation_url: "https://attestation.example.invalid".into(),
+                min_finality_threshold: 2000,
+                max_fee: "0".into(),
+            },
+        })
+        .unwrap();
+    assert!(w
+        .db
+        .mark_cctp_part_burned(
+            part,
+            &crate::db::BurnRecord {
+                tx_hash: hash32(0xb0),
+                block_number: 101,
+                block_hash: hash32(0xb1),
+                accepted_at: 1,
+                message: "0x".into(),
+            }
+        )
+        .unwrap());
+
+    // The token on a plain whole-balance target (a configuration REQ-SW-19
+    // refuses at load while the part is in flight).
+    let mut plain = w.config("\"hold\"");
+    for target in plain.token_targets.values_mut() {
+        target.kind = crate::config::TargetKind::Transfer;
+        target.address = Some(OTHERS_TARGET.to_string());
+        target.cctp = None;
+        target.per_transfer = false;
+        target.min = None;
+        target.max = None;
+    }
+    let sweeper = w.sweeper(plain);
+    for _ in 0..12 {
+        w.pass(&sweeper).await;
+    }
+    assert_eq!(w.status(&key), "detected", "not settled without a sweep");
+    assert!(!w.swept_webhook(&key));
+    assert_eq!(w.nonce(w.client), 0);
+}
+
+/// REQ-SW-6, REQ-SW-19: a burned deposit leaves the plan, so a whole-balance
+/// `others` sweep of the same token at that address runs (an `others` route
+/// stored before the address's registration became a client).
+#[tokio::test]
+async fn req_sw_19_a_whole_balance_others_sweep_runs_beside_a_burned_deposit() {
+    let w = World::new().await;
+    let burned = w.deposit("user_1", 1, 5 * USDC);
+    w.approve_and_burn(&w.burner()).await;
+    assert_eq!(w.status(&burned), "burned");
+
+    let other = w.deposit("user_1", 2, 3 * USDC);
+    w.db.fix_deposit_route(
+        CHAIN,
+        &other,
+        &w.token().to_string(),
+        &crate::db::DepositRoute::others(),
+    )
+    .unwrap();
+    let sweeper = w.sweeper(w.config(&format!(
+        "{{ kind = \"transfer\", address = \"{OTHERS_TARGET}\" }}"
+    )));
+    w.pass(&sweeper).await;
+    let intent = w.open_intent("user_1").expect("the others sweep");
+    assert!(!intent.group_key.contains("cctp"));
+    assert_eq!(intent.amount, (3 * USDC).to_string(), "the whole balance");
+    w.mine();
+    w.pass(&sweeper).await;
+    w.pass(&sweeper).await;
+    assert_eq!(w.status(&other), "swept");
+    assert!(w.swept_webhook(&other));
+    assert_eq!(w.status(&burned), "burned");
+    assert!(!w.swept_webhook(&burned));
+}
+
+/// REQ-SW-14: a deposit waiting for a person on the pair is reserved only for
+/// what it is still owed, its burned part counted as paid; another deposit of
+/// the pair is burned with no `balance_shortfall`.
+#[tokio::test]
+async fn req_sw_14_a_deposit_in_review_is_reserved_only_for_what_it_still_owes() {
+    let w = World::new().await;
+    let split = w.deposit("user_1", 1, 25 * USDC);
+    let messenger = w.messenger();
+    w.src
+        .lock()
+        .unwrap()
+        .set_allowance(w.client, messenger, U256::MAX);
+    let sweeper = w.burner();
+    w.pass(&sweeper).await; // its first part
+    w.mine();
+    w.bury();
+    // It goes to a person before the part is accepted; another deposit arrives.
+    w.db.mark_erc20_deposits_needs_review_for_keys(
+        CHAIN,
+        std::slice::from_ref(&split),
+        "sweep_review",
+    )
+    .unwrap();
+    let fresh = w.deposit("user_1", 2, 5 * USDC);
+    w.pass(&sweeper).await; // the part accepted; then the fresh deposit planned
+    assert_eq!(w.parts(&split)[0].state, PartState::Burned);
+    // Balance: 25 - 8.333334 + 5. Reserved for the split one: 16.666666, not 25.
+    assert_eq!(w.db.get_review_kind(CHAIN, &fresh).unwrap(), None);
+    let intent = w.open_intent("user_1").expect("the fresh deposit's burn");
+    assert_eq!(intent.keys, vec![fresh.clone()]);
+    w.mine();
+    w.bury();
+    w.pass(&sweeper).await;
+    assert_eq!(w.status(&fresh), "burned");
+    assert_eq!(w.status(&split), "needs_review");
+    assert_eq!(
+        w.parts(&split).len(),
+        1,
+        "the reviewed deposit is not burned on"
+    );
 }

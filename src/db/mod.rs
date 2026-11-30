@@ -1141,6 +1141,28 @@ impl Db {
         }
     }
 
+    /// A token deposit's status: `detected`, `swept`, `failed`, `needs_review`,
+    /// or `burned` (amendment 0008 A2).
+    pub fn get_erc20_deposit_status(&self, chain: &str, local_key: &str) -> Result<Option<String>> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.get_erc20_deposit_status(chain, local_key),
+            DbInner::Postgres(p) => p.get_erc20_deposit_status(chain, local_key),
+        }
+    }
+
+    /// `detected` -> `burned` (amendment 0008 A2, `REQ-SW-16`): nothing is left
+    /// to burn and every part not abandoned is in flight or minted. The store
+    /// checks the parts itself: none `burning` or `landed`, at least one burned,
+    /// attested or minted. The caller checks that the parts cover the amount.
+    /// A burned deposit is not planned again; only its mints settle it. False
+    /// when the deposit is not `detected` or its parts do not allow it.
+    pub fn mark_erc20_deposit_burned(&self, chain: &str, local_key: &str) -> Result<bool> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.mark_erc20_deposit_burned(chain, local_key),
+            DbInner::Postgres(p) => p.mark_erc20_deposit_burned(chain, local_key),
+        }
+    }
+
     pub fn get_review_kind(&self, chain: &str, local_key: &str) -> Result<Option<String>> {
         match self.inner.as_ref() {
             DbInner::Sqlite(s) => s.get_review_kind(chain, local_key),
