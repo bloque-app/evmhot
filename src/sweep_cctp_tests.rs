@@ -3178,3 +3178,303 @@ async fn req_sw_18_a_plain_token_makes_no_mint_lookup() {
     );
     assert!(a.iris.requests().is_empty());
 }
+
+/// REQ-SW-18: an endpoint that answers an empty list for the range holding the
+/// mint (it had not indexed it yet) does not hide the mint: the search that
+/// reached the detection height starts again from the burn's head, and the
+/// next pass finds it.
+#[tokio::test]
+async fn req_sw_18_a_range_answered_empty_is_searched_again_from_the_burns_head() {
+    let w = World::new().await;
+    let a = w.attesting();
+    let key = w.attested_parts(&a, 5 * USDC, 1).await;
+    let part = w.parts(&key)[0].clone();
+    let mint = w.relay_by_other(&[attested_of(&part)]);
+    w.bury_dst();
+    w.dst_endpoint.lock().unwrap().empty_get_logs = 1;
+    w.pass(&a.sweeper).await;
+    assert_eq!(w.parts(&key)[0].state, PartState::Attested, "missed once");
+    w.pass(&a.sweeper).await;
+    let transfers = w.mint_transfers(mint);
+    assert_minted_by(
+        &w,
+        &w.parts(&key)[0],
+        mint,
+        transfers[0].0,
+        U256::from(5 * USDC),
+    );
+    let searches = w.dst_calls("eth_getLogs").await;
+    assert_eq!(searches.len(), 2);
+    let from = |p: &serde_json::Value| {
+        u64::from_str_radix(
+            p[0]["fromBlock"].as_str().unwrap().trim_start_matches("0x"),
+            16,
+        )
+        .unwrap()
+    };
+    assert!(searches.iter().all(|p| from(p) == part.dest_head));
+}
+
+/// REQ-SW-18: a used nonce whose mint keeps not being found is warned about
+/// once it has lasted 5 minutes, then at most hourly; not every pass.
+#[tokio::test]
+async fn req_sw_18_a_missing_mint_is_warned_about_at_most_hourly() {
+    let log = LogBuf::default();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let w = World::new().await;
+    let a = w.attesting();
+    let key = w.attested_parts(&a, 5 * USDC, 1).await;
+    w.relay_by_other(&[attested_of(&w.parts(&key)[0])]);
+    w.bury_dst();
+    w.dst_endpoint.lock().unwrap().empty_get_logs = u32::MAX;
+    let warned = || log.text().matches("no passing mint was found").count();
+    for _ in 0..5 {
+        w.pass(&a.sweeper).await;
+        a.clock.advance(60);
+    }
+    assert_eq!(warned(), 0, "not in the first 5 minutes");
+    for _ in 0..30 {
+        w.pass(&a.sweeper).await;
+        a.clock.advance(60);
+    }
+    assert_eq!(warned(), 1, "once, not every pass");
+    a.clock.advance(3600);
+    w.pass(&a.sweeper).await;
+    w.pass(&a.sweeper).await;
+    assert_eq!(warned(), 2, "again after an hour");
+    assert_eq!(w.parts(&key)[0].state, PartState::Attested);
+}
+
+fn deposit_of(w: &World, key: &str, amount: u128) -> crate::db::Erc20Deposit {
+    crate::db::Erc20Deposit {
+        key: key.to_string(),
+        account_id: "user_1".into(),
+        amount: amount.to_string(),
+        token_address: w.token().to_string(),
+        token_symbol: "USDC".into(),
+        from_address: Some(SENDER.into()),
+    }
+}
+
+fn record_test_sweep(w: &World, key: &str, amount: u128) {
+    w.db.record_sweep(
+        CHAIN,
+        &[key.to_string()],
+        &crate::db::SweepRecord {
+            sweep_tx_hash: hash32(0xbad),
+            sweep_block_number: 1,
+            sweep_block_hash: hash32(0xbad1),
+            sweep_log_index: 0,
+            sweep_amount: amount.to_string(),
+            sweep_target: None,
+        },
+    )
+    .unwrap();
+}
+
+/// REQ-SW-15, REQ-SW-16: earlier recorded sweeps and parts not yet minted are
+/// different money, and are summed in what a deposit is owed.
+#[tokio::test]
+async fn req_sw_16_earlier_sweeps_and_parts_in_flight_are_summed() {
+    let w = World::new().await;
+    let a = w.attesting();
+    let key = w.attested_parts(&a, 5 * USDC, 1).await;
+    record_test_sweep(&w, &key, USDC);
+    let deposit = deposit_of(&w, &key, 20 * USDC);
+    assert_eq!(
+        a.sweeper.remaining_owed_for_tests(&deposit).await.unwrap(),
+        U256::from(14 * USDC),
+        "20 less a 1 USDC sweep less a 5 USDC part"
+    );
+}
+
+/// INV-5, T-005-08's checklist: a minted part beside a recorded sweep of the
+/// same deposit would count the amount twice, and is refused.
+#[tokio::test]
+async fn req_sw_16_a_minted_part_beside_a_recorded_sweep_is_refused() {
+    let w = World::new().await;
+    let a = w.attesting();
+    let key = w.attested_parts(&a, 5 * USDC, 1).await;
+    w.relay_by_other(&[attested_of(&w.parts(&key)[0])]);
+    w.bury_dst();
+    w.pass(&a.sweeper).await;
+    assert_eq!(w.parts(&key)[0].state, PartState::Minted);
+    let deposit = deposit_of(&w, &key, 5 * USDC);
+    assert_eq!(
+        a.sweeper.remaining_owed_for_tests(&deposit).await.unwrap(),
+        U256::ZERO
+    );
+    record_test_sweep(&w, &key, 5 * USDC);
+    let err = a
+        .sweeper
+        .remaining_owed_for_tests(&deposit)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("counted twice"), "{err}");
+}
+
+/// A destination receipt with its logs changed by `f`; block-level log
+/// indexes follow the new order.
+fn receipt_with(w: &World, tx: B256, f: &dyn Fn(&mut Vec<RawLog>)) -> TransactionReceipt {
+    let d = w.dst.lock().unwrap();
+    let mut json = d.receipt_json(tx);
+    let template = json["logs"][0].clone();
+    let base = u64::from_str_radix(
+        template["logIndex"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("0x"),
+        16,
+    )
+    .unwrap();
+    let mut logs = d.tx_logs(tx).unwrap();
+    drop(d);
+    f(&mut logs);
+    json["logs"] = serde_json::Value::Array(
+        logs.iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let mut v = template.clone();
+                v["address"] = serde_json::json!(l.address.to_string());
+                v["topics"] =
+                    serde_json::json!(l.topics.iter().map(|t| t.to_string()).collect::<Vec<_>>());
+                v["data"] = serde_json::json!(l.data.to_string());
+                v["logIndex"] = serde_json::json!(format!("0x{:x}", base + i as u64));
+                v
+            })
+            .collect(),
+    );
+    serde_json::from_value(json).unwrap()
+}
+
+/// Rewrites the receipt's `MessageReceived`.
+fn with_received(f: impl Fn(&mut MessageReceived)) -> impl Fn(&mut Vec<RawLog>) {
+    move |logs| {
+        for l in logs.iter_mut() {
+            if let Some(mut ev) = l.decode::<MessageReceived>() {
+                f(&mut ev);
+                *l = RawLog::of(l.address, &ev);
+            }
+        }
+    }
+}
+
+/// Rewrites the burn body the receipt's `MessageReceived` carries.
+fn with_body(f: impl Fn(&mut BurnMessageV2)) -> impl Fn(&mut Vec<RawLog>) {
+    with_received(move |ev| {
+        let mut b = BurnMessageV2::decode(&ev.messageBody).unwrap();
+        f(&mut b);
+        ev.messageBody = alloy::primitives::Bytes::from(b.encode());
+    })
+}
+
+/// REQ-SW-18, INV-5: the mint check refuses a receipt whose `MessageReceived`
+/// has another source domain or sender, whose body differs in any field the
+/// burn fixed, whose `MintAndWithdraw` disagrees with the `Transfer`, that
+/// mints another token, or that holds two `Transfer(0x0 -> recipient)` in the
+/// message's call. The unchanged receipt passes.
+#[tokio::test]
+async fn req_sw_18_the_mint_check_refuses_every_mismatch() {
+    let w = World::new().await;
+    let a = w.attesting();
+    let key = w.attested_parts(&a, 5 * USDC, 1).await;
+    let part = w.parts(&key)[0].clone();
+    let mint = w.relay_by_other(&[attested_of(&part)]);
+    w.bury_dst();
+    let height = w.dst.lock().unwrap().head() - OFFSET;
+    let want = MintExpectations::of(&part).unwrap();
+    let (token, recipient) = (w.dst.lock().unwrap().dep.token, w.recipient);
+
+    let unchanged = receipt_with(&w, mint, &|_| {});
+    assert!(matches!(
+        evaluate_mint_receipt(&unchanged, &want, height),
+        MintVerdict::Passed(_)
+    ));
+
+    type Change = Box<dyn Fn(&mut Vec<RawLog>)>;
+    let cases: Vec<(&str, Change)> = vec![
+        (
+            "sourceDomain",
+            Box::new(with_received(|ev| ev.sourceDomain = 99)),
+        ),
+        (
+            "sender",
+            Box::new(with_received(|ev| ev.sender = B256::repeat_byte(0x51))),
+        ),
+        ("body version", Box::new(with_body(|b| b.version += 1))),
+        (
+            "body burnToken",
+            Box::new(with_body(|b| b.burn_token = B256::repeat_byte(0x52))),
+        ),
+        (
+            "body mintRecipient",
+            Box::new(with_body(|b| b.mint_recipient = B256::repeat_byte(0x53))),
+        ),
+        (
+            "body amount",
+            Box::new(with_body(|b| b.amount += U256::from(1u8))),
+        ),
+        (
+            "body messageSender",
+            Box::new(with_body(|b| b.message_sender = B256::repeat_byte(0x54))),
+        ),
+        (
+            "body maxFee",
+            Box::new(with_body(|b| b.max_fee += U256::from(1u8))),
+        ),
+        (
+            "body hookData",
+            Box::new(with_body(|b| {
+                b.hook_data = alloy::primitives::Bytes::from_static(&[1])
+            })),
+        ),
+        (
+            "MintAndWithdraw amount",
+            Box::new(|logs: &mut Vec<RawLog>| {
+                for l in logs.iter_mut() {
+                    if let Some(mut m) = l.decode::<ITokenMessengerV2::MintAndWithdraw>() {
+                        m.amount -= U256::from(1u8);
+                        *l = RawLog::of(l.address, &m);
+                    }
+                }
+            }),
+        ),
+        (
+            "another token",
+            Box::new(move |logs: &mut Vec<RawLog>| {
+                for l in logs.iter_mut() {
+                    if l.address == token && l.decode::<IErc20::Transfer>().is_some() {
+                        l.address = Address::repeat_byte(0x55);
+                    }
+                }
+            }),
+        ),
+        (
+            "two Transfers to the recipient",
+            Box::new(move |logs: &mut Vec<RawLog>| {
+                let i = logs
+                    .iter()
+                    .position(|l| {
+                        l.address == token
+                            && l.decode::<IErc20::Transfer>()
+                                .is_some_and(|t| t.from == Address::ZERO && t.to == recipient)
+                    })
+                    .unwrap();
+                let copy = logs[i].clone();
+                logs.insert(i + 1, copy);
+            }),
+        ),
+    ];
+    for (name, change) in &cases {
+        let receipt = receipt_with(&w, mint, change.as_ref());
+        match evaluate_mint_receipt(&receipt, &want, height) {
+            MintVerdict::Refused(why) => assert!(!why.is_empty(), "{name}"),
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+}

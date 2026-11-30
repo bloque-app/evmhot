@@ -13,7 +13,11 @@
 //!    searched in ranges of [`LOG_RANGE`] blocks, from the destination head
 //!    recorded on the burn's intent up to the destination's detection height,
 //!    at most [`MAX_RANGES_PER_PASS`] ranges per part per pass. How far the
-//!    search got is kept in memory, only ever up to the detection height.
+//!    search got is kept in memory, only ever up to the detection height; a
+//!    search that reaches the detection height without a passing mint starts
+//!    again from the recorded head on the next pass (an endpoint may have
+//!    answered an empty list for a range it had not indexed), and a miss that
+//!    lasts is warned about, at most hourly.
 //! 3. Otherwise nothing: the part is left `attested` for the relayer (T-005-09).
 //!
 //! **The check** ([`evaluate_mint_receipt`]): the receipt is at or below the
@@ -71,6 +75,12 @@ use tracing::{debug, error, info, warn};
 pub(crate) const LOG_RANGE: u64 = 1_000;
 /// Ranges one part's search may cover in one pass.
 pub(crate) const MAX_RANGES_PER_PASS: u64 = 10;
+/// A used nonce whose search keeps reaching the detection height with no
+/// passing mint is warned about once it has lasted this long (a mint just
+/// above the detection height is the usual, short-lived reason)...
+const MISSING_WARN_AFTER_SECS: u64 = 5 * 60;
+/// ...then again at most this often.
+const MISSING_WARN_EVERY_SECS: u64 = 60 * 60;
 
 /// What the mint lookup remembers between passes, per part id. In memory only.
 #[derive(Default)]
@@ -81,6 +91,10 @@ pub(super) struct MintLookup {
     next_from: HashMap<i64, u64>,
     /// Transactions already refused for a part: logged once.
     refused: HashSet<(i64, B256)>,
+    /// When a part's used nonce was first searched up to the detection height
+    /// with no passing mint found, and when that was last warned about.
+    missing_since: HashMap<i64, u64>,
+    missing_warned: HashMap<i64, u64>,
 }
 
 impl MintLookup {
@@ -88,12 +102,20 @@ impl MintLookup {
         self.reported.retain(|id, _| live.contains(id));
         self.next_from.retain(|id, _| live.contains(id));
         self.refused.retain(|(id, _)| live.contains(id));
+        self.missing_since.retain(|id, _| live.contains(id));
+        self.missing_warned.retain(|id, _| live.contains(id));
     }
 
     fn forget(&mut self, id: i64) {
         self.reported.remove(&id);
         self.next_from.remove(&id);
         self.refused.retain(|(p, _)| *p != id);
+        self.clear_missing(id);
+    }
+
+    fn clear_missing(&mut self, id: i64) {
+        self.missing_since.remove(&id);
+        self.missing_warned.remove(&id);
     }
 }
 
@@ -493,6 +515,7 @@ impl Sweeper {
             ._0;
         if used.is_zero() {
             // 3. Not minted by anyone: the relayer's (T-005-09). Nothing is sent here.
+            self.mint_lookup.lock().unwrap().clear_missing(part.id);
             debug!(
                 "[{}] part {} of deposit {}: nonce {} unused on {dest}; left for the relayer",
                 self.chain.name, part.part_index, part.deposit_key, want.nonce
@@ -568,14 +591,61 @@ impl Sweeper {
                 .next_from
                 .insert(part.id, from);
         }
-        debug!(
-            "[{}] part {}: no MessageReceived for its nonce up to block {} of {}",
-            self.chain.name,
-            part.part_index,
-            from.saturating_sub(1),
-            part.params.destination
-        );
+        if from > height {
+            // The whole range up to the detection height was searched and the
+            // used nonce's mint was not found. An endpoint that answered an
+            // empty list for a range it had not indexed yet would otherwise
+            // hide the mint for good: the next pass searches again from the
+            // head recorded on the burn.
+            self.mint_lookup.lock().unwrap().next_from.remove(&part.id);
+            self.note_missing_mint(part, want, height);
+        } else {
+            debug!(
+                "[{}] part {}: no MessageReceived for its nonce up to block {} of {} yet",
+                self.chain.name,
+                part.part_index,
+                from.saturating_sub(1),
+                part.params.destination
+            );
+        }
         Ok(())
+    }
+
+    /// A used nonce with no passing mint up to the detection height: warned
+    /// about once it has lasted [`MISSING_WARN_AFTER_SECS`], then at most every
+    /// [`MISSING_WARN_EVERY_SECS`]; debug otherwise.
+    fn note_missing_mint(&self, part: &CctpPart, want: &MintExpectations, height: u64) {
+        let now = self.now_secs();
+        let (since, warn_now) = {
+            let mut m = self.mint_lookup.lock().unwrap();
+            let since = *m.missing_since.entry(part.id).or_insert(now);
+            let due = now >= since + MISSING_WARN_AFTER_SECS
+                && m.missing_warned
+                    .get(&part.id)
+                    .is_none_or(|t| now >= t + MISSING_WARN_EVERY_SECS);
+            if due {
+                m.missing_warned.insert(part.id, now);
+            }
+            (since, due)
+        };
+        if warn_now {
+            warn!(
+                "[{}] part {} of deposit {}: nonce {} is used on {} but no passing mint was found from block {} to the detection height {height} for {}s; searching again from block {}",
+                self.chain.name,
+                part.part_index,
+                part.deposit_key,
+                want.nonce,
+                part.params.destination,
+                part.dest_head,
+                now - since,
+                part.dest_head
+            );
+        } else {
+            debug!(
+                "[{}] part {}: nonce used, no passing mint up to {height}; searching again from block {}",
+                self.chain.name, part.part_index, part.dest_head
+            );
+        }
     }
 
     async fn check_mint_tx(

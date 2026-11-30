@@ -1966,10 +1966,12 @@ impl Sweeper {
     ///
     /// A minted part is the record of its sweep (F-005 T-005-08): its mint and
     /// coordinate are stored on the part, never as a row of `sweeps`, so each
-    /// burned amount is counted here exactly once, as a part. A deposit with
-    /// both a recorded sweep and a part not abandoned would be counted twice;
-    /// no path makes one, and this refuses to say what it is owed if one ever
-    /// appears, rather than pay it twice.
+    /// burned amount is counted here exactly once, as a part. Recorded sweeps
+    /// and parts of one deposit are otherwise summed: they are different
+    /// money. The one mix that would count an amount twice is a `minted` part
+    /// beside a recorded sweep of the same deposit (its mint written as a sweep
+    /// too); no path makes one, and this refuses to say what such a deposit is
+    /// owed rather than pay it twice.
     async fn remaining_owed(&self, group: &[Erc20Deposit]) -> Result<U256> {
         let keys: Vec<String> = group.iter().map(|d| d.key.clone()).collect();
         let mut owed = U256::ZERO;
@@ -1983,9 +1985,11 @@ impl Sweeper {
         }
         if group.iter().any(|d| self.may_have_parts(&d.token_address)) {
             let parts = self.live_parts_of(&keys).await?;
-            if let Some(p) = parts.iter().find(|p| swept_keys.contains(&p.deposit_key)) {
+            if let Some(p) = parts.iter().find(|p| {
+                p.state == crate::db::PartState::Minted && swept_keys.contains(&p.deposit_key)
+            }) {
                 return Err(anyhow::anyhow!(
-                    "deposit {} has a recorded sweep and a cctp_burn part (part {}): its amount would be counted twice",
+                    "deposit {} has a recorded sweep and a minted cctp_burn part (part {}): its amount would be counted twice",
                     p.deposit_key,
                     p.part_index
                 ));

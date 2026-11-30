@@ -48,6 +48,9 @@
     here from T-005-08).
 - T-005-11 `cctp_unminted`, then a read-only fork test against the deployed contracts; settle the unverified points
   in `plan.md`.
+  - [ ] `cctp_unminted` also covers a part whose nonce is used on the destination but whose mint never passes the
+    check (T-005-08): today that is only an `error!`, logged once per transaction per process, and a used nonce
+    with no mint found up to the detection height only a `warn!`, at most hourly.
 - T-005-12 Rollout gate: consumers confirm 1.1.0. Then a test deposit on Base in the test environment (the owner
   sends it), then production on the owner's yes. The two Base RPC URLs must be different providers: the load-time
   check compares URL strings only, so two URLs that reach the same node (a trailing slash, a key or a vhost apart)
