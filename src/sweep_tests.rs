@@ -2508,6 +2508,8 @@ async fn a_plain_token_never_reads_cctp_parts() {
     assert_eq!(rpc.sent(), 3);
     assert!(fx.swept_webhook("0xaaa:1").is_some());
     assert_eq!(sweeper.parts_reads(), 0);
+    // REQ-SW-17: a plain token's sender is never checked.
+    assert_eq!(sweeper.code_reads(), 0);
 }
 
 #[tokio::test]

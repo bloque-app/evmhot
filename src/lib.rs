@@ -437,6 +437,21 @@ impl HotWalletService {
                     }
                 }
             }
+            // REQ-SW-17: the sender check reads on two independent endpoints, each
+            // its own provider (the pool would answer from either).
+            if ctx
+                .cfg
+                .token_targets
+                .values()
+                .any(|t| t.kind == crate::config::TargetKind::CctpBurn)
+            {
+                let mut endpoints = Vec::with_capacity(2);
+                for url in ctx.cfg.rpc_urls.iter().take(2) {
+                    endpoints
+                        .push(crate::rpc_pool::connect_provider(std::slice::from_ref(url)).await?);
+                }
+                sweeper = sweeper.with_sender_endpoints(endpoints);
+            }
             let chain_name = ctx.cfg.name.clone();
             tokio::spawn(async move {
                 tracing::info!("[{chain_name}] Starting Sweeper");

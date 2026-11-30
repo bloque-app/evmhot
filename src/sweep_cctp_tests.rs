@@ -36,6 +36,11 @@ struct World {
     src_server: MockServer,
     dst_server: MockServer,
     dst_endpoint: SharedEndpoint,
+    /// The two source endpoints of the sender check, each its own server on
+    /// the source chain, with its own answers (`REQ-SW-17`).
+    sender_a: SharedEndpoint,
+    sender_b: SharedEndpoint,
+    sender_servers: [MockServer; 2],
     db: Db,
     _db_file: NamedTempFile,
     /// The deposit address of `user_1`, a listed client.
@@ -52,6 +57,12 @@ impl World {
         let src_server = serve(src.clone()).await;
         let dst_endpoint: SharedEndpoint = Arc::new(Mutex::new(Endpoint::default()));
         let dst_server = serve_endpoint(dst.clone(), dst_endpoint.clone()).await;
+        let sender_a: SharedEndpoint = Arc::new(Mutex::new(Endpoint::default()));
+        let sender_b: SharedEndpoint = Arc::new(Mutex::new(Endpoint::default()));
+        let sender_servers = [
+            serve_endpoint(src.clone(), sender_a.clone()).await,
+            serve_endpoint(src.clone(), sender_b.clone()).await,
+        ];
         let db_file = NamedTempFile::new().unwrap();
         let db = Db::new(db_file.path().to_str().unwrap()).unwrap();
         let wallet = Wallet::new(TEST_MNEMONIC.to_string());
@@ -71,6 +82,9 @@ impl World {
             src_server,
             dst_server,
             dst_endpoint,
+            sender_a,
+            sender_b,
+            sender_servers,
             db,
             _db_file: db_file,
             client,
@@ -169,6 +183,12 @@ allowed_token_addresses = ["{dest_token}"]
             faucet,
         )
         .with_destination("polygon", http_provider_boxed(&self.dst_server.uri()))
+        .with_sender_endpoints(
+            self.sender_servers
+                .iter()
+                .map(|s| http_provider_boxed(&s.uri()))
+                .collect(),
+        )
     }
 
     fn burner(&self) -> Sweeper {
@@ -1555,4 +1575,210 @@ async fn req_sw_14_a_deposit_in_review_is_reserved_only_for_what_it_still_owes()
         1,
         "the reviewed deposit is not burned on"
     );
+}
+
+// ------------------------------------------------------------ the sender check
+
+use crate::db::SenderVerdict;
+use crate::fake_cctp::designator_7702;
+
+impl World {
+    fn set_sender_code(&self, endpoint: &SharedEndpoint, code: alloy::primitives::Bytes) {
+        endpoint
+            .lock()
+            .unwrap()
+            .code
+            .insert(Address::from_str(SENDER).unwrap(), code);
+    }
+
+    fn sender_verdict(&self, key: &str) -> Option<SenderVerdict> {
+        self.db.get_sender_verdict(CHAIN, key).unwrap()
+    }
+}
+
+/// REQ-SW-17: a sender with no code on both endpoints burns, and the verdict
+/// is stored with the deposit.
+#[tokio::test]
+async fn req_sw_17_a_sender_with_no_code_burns() {
+    let w = World::new().await;
+    let key = w.deposit("user_1", 1, 5 * USDC);
+    let sweeper = w.burner();
+    w.pass(&sweeper).await;
+    assert_eq!(w.sender_verdict(&key), Some(SenderVerdict::Empty));
+    assert!(w.open_intent("user_1").is_some(), "the approval is sent");
+    assert_eq!(w.db.get_review_kind(CHAIN, &key).unwrap(), None);
+    assert_eq!(sweeper.code_reads(), 2);
+}
+
+/// REQ-SW-17: an EIP-7702 delegation designator on both endpoints passes.
+#[tokio::test]
+async fn req_sw_17_a_7702_delegation_burns() {
+    let w = World::new().await;
+    let key = w.deposit("user_1", 1, 5 * USDC);
+    let delegate = designator_7702(Address::repeat_byte(0x77));
+    w.set_sender_code(&w.sender_a, delegate.clone());
+    w.set_sender_code(&w.sender_b, delegate);
+    let sweeper = w.burner();
+    w.pass(&sweeper).await;
+    assert_eq!(w.sender_verdict(&key), Some(SenderVerdict::Delegation));
+    assert!(w.open_intent("user_1").is_some());
+    assert_eq!(w.db.get_review_kind(CHAIN, &key).unwrap(), None);
+}
+
+/// The designator is exact: the prefix with another length is a contract.
+#[test]
+fn req_sw_17_only_the_exact_designator_is_a_delegation() {
+    use super::sweeper::cctp_leg_for_tests::classify_sender_code as c;
+    assert_eq!(c(&[]), SenderVerdict::Empty);
+    let mut d = vec![0xef, 0x01, 0x00];
+    d.extend([7u8; 20]);
+    assert_eq!(c(&d), SenderVerdict::Delegation);
+    d.push(0);
+    assert_eq!(c(&d), SenderVerdict::Contract);
+    d.truncate(22);
+    assert_eq!(c(&d), SenderVerdict::Contract);
+    let mut other = vec![0xef, 0x01, 0x01];
+    other.extend([7u8; 20]);
+    assert_eq!(c(&other), SenderVerdict::Contract);
+    assert_eq!(c(&[0x60, 0x80]), SenderVerdict::Contract);
+}
+
+/// REQ-SW-17, REQ-OB-4: a contract sender raises `contract_sender`, the deposit
+/// goes to review, nothing is sent; a release later is held again by the
+/// stored verdict without a read.
+#[tokio::test]
+async fn req_sw_17_a_contract_sender_is_held_for_review() {
+    let w = World::new().await;
+    let key = w.deposit("user_1", 1, 5 * USDC);
+    let code = alloy::primitives::Bytes::from(vec![0x60, 0x80, 0x60, 0x40]);
+    w.set_sender_code(&w.sender_a, code.clone());
+    w.set_sender_code(&w.sender_b, code);
+    let sweeper = w.burner();
+    w.pass(&sweeper).await;
+    assert_eq!(w.sender_verdict(&key), Some(SenderVerdict::Contract));
+    assert_eq!(w.status(&key), "needs_review");
+    assert_eq!(
+        w.db.get_review_kind(CHAIN, &key).unwrap().as_deref(),
+        Some("contract_sender")
+    );
+    assert!(w.open_intent("user_1").is_none());
+    assert!(w.parts(&key).is_empty());
+    assert_eq!(w.nonce(w.client), 0);
+    // An operator puts it back: the stored verdict holds it again, no new read.
+    w.db.release_review_deposits_for_keys(CHAIN, std::slice::from_ref(&key), false)
+        .unwrap();
+    let reads = sweeper.code_reads();
+    w.pass(&sweeper).await;
+    assert_eq!(sweeper.code_reads(), reads);
+    assert_eq!(w.status(&key), "needs_review");
+    assert!(w.open_intent("user_1").is_none());
+}
+
+/// REQ-SW-17: two endpoints that disagree store no verdict and burn nothing;
+/// `sender_unchecked` is raised after an hour of that, then hourly, and not
+/// before. When they agree again the burn goes ahead.
+#[tokio::test]
+async fn req_sw_17_disagreeing_endpoints_raise_sender_unchecked_after_an_hour() {
+    let w = World::new().await;
+    let key = w.deposit("user_1", 1, 5 * USDC);
+    w.set_sender_code(
+        &w.sender_a,
+        alloy::primitives::Bytes::from(vec![0x60, 0x80]),
+    );
+    let sweeper = w.burner();
+    let log = LogBuf::default();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(log.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(sub);
+    for _ in 0..3 {
+        w.pass(&sweeper).await;
+    }
+    assert_eq!(w.sender_verdict(&key), None);
+    assert!(w.open_intent("user_1").is_none());
+    assert_eq!(w.status(&key), "detected");
+    assert!(!log.text().contains("kind=sender_unchecked"));
+    sweeper.age_sender_unchecked(&key, std::time::Duration::from_secs(3601));
+    w.pass(&sweeper).await;
+    let alerts = |l: &LogBuf| l.text().matches("kind=sender_unchecked").count();
+    assert_eq!(alerts(&log), 1);
+    assert!(log.text().contains(&format!("deposit=base:{key}")));
+    // Not again until another hour has passed.
+    w.pass(&sweeper).await;
+    assert_eq!(alerts(&log), 1);
+    sweeper.age_sender_unchecked(&key, std::time::Duration::from_secs(3601));
+    w.pass(&sweeper).await;
+    assert_eq!(alerts(&log), 2);
+    assert_eq!(w.sender_verdict(&key), None);
+    // They agree: the verdict is stored and the burn goes ahead.
+    w.set_sender_code(
+        &w.sender_b,
+        alloy::primitives::Bytes::from(vec![0x60, 0x80]),
+    );
+    w.pass(&sweeper).await;
+    assert_eq!(w.sender_verdict(&key), Some(SenderVerdict::Contract));
+    assert_eq!(w.status(&key), "needs_review");
+}
+
+/// REQ-SW-17: one endpoint failing stores no verdict and sends nothing, and
+/// nothing is raised within the hour.
+#[tokio::test]
+async fn req_sw_17_a_failing_endpoint_stores_no_verdict_and_burns_nothing() {
+    let w = World::new().await;
+    let key = w.deposit("user_1", 1, 5 * USDC);
+    w.sender_b
+        .lock()
+        .unwrap()
+        .fail
+        .insert("eth_getCode".into(), (-32000, "backend unavailable".into()));
+    let sweeper = w.burner();
+    w.pass(&sweeper).await;
+    assert_eq!(w.sender_verdict(&key), None);
+    assert!(w.open_intent("user_1").is_none());
+    assert_eq!(w.nonce(w.client), 0);
+    assert_eq!(w.status(&key), "detected");
+    // The endpoint is back: the next pass decides.
+    w.sender_b.lock().unwrap().fail.clear();
+    w.pass(&sweeper).await;
+    assert_eq!(w.sender_verdict(&key), Some(SenderVerdict::Empty));
+    assert!(w.open_intent("user_1").is_some());
+}
+
+/// REQ-SW-17: the stored verdict is reused by later passes and later parts of
+/// a split deposit: no further `eth_getCode`.
+#[tokio::test]
+async fn req_sw_17_the_stored_verdict_is_reused_across_parts() {
+    let w = World::new().await;
+    let key = w.deposit("user_1", 1, 25 * USDC);
+    let sweeper = w.burner();
+    w.approve_and_burn(&sweeper).await;
+    for _ in 0..2 {
+        w.mine();
+        w.bury();
+        w.pass(&sweeper).await;
+    }
+    assert_eq!(w.parts(&key).len(), 3);
+    assert_eq!(sweeper.code_reads(), 2, "one read on each endpoint, once");
+}
+
+/// REQ-SW-17: the first stored verdict stands, even if the code changes.
+#[tokio::test]
+async fn req_sw_17_the_first_verdict_stands_when_the_code_changes() {
+    let w = World::new().await;
+    let key = w.deposit("user_1", 1, 25 * USDC);
+    let sweeper = w.burner();
+    w.pass(&sweeper).await;
+    assert_eq!(w.sender_verdict(&key), Some(SenderVerdict::Empty));
+    let code = alloy::primitives::Bytes::from(vec![0x60, 0x80]);
+    w.set_sender_code(&w.sender_a, code.clone());
+    w.set_sender_code(&w.sender_b, code);
+    // A fresh sweeper (a restart) still holds the stored verdict.
+    let again = w.burner();
+    w.mine();
+    w.bury();
+    w.pass(&again).await;
+    assert_eq!(w.sender_verdict(&key), Some(SenderVerdict::Empty));
+    assert_eq!(w.db.get_review_kind(CHAIN, &key).unwrap(), None);
+    assert_eq!(again.code_reads(), 0);
 }
