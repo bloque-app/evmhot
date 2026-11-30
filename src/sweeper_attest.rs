@@ -12,7 +12,9 @@
 //! **What is recorded.** Only a `complete` message that is the burn's own
 //! (`matches_burn`: every field the attester does not assign equals the burn's)
 //! is recorded, through `record_cctp_attestation`, and the part becomes
-//! `attested`. A `Malformed` answer, a message that is not the burn's, or a
+//! `attested`. A `destinationMintTxHash` the answer carries for it is handed
+//! to the mint lookup (`sweeper_mint.rs`), which checks that transaction
+//! first. A `Malformed` answer, a message that is not the burn's, or a
 //! transport or 5xx failure records nothing; the part is polled again later.
 //! No alert kind exists in `REQ-OB-4` for these, so they are logged (`warn`,
 //! with a repeat every 10th failure of a part) and retried: a `Malformed`
@@ -255,8 +257,11 @@ impl Sweeper {
             }
             Ok(MessagesAnswer::Messages(list)) => {
                 match select_message(&list, &burn_message, None) {
-                    Selected::Found(c) => {
+                    Selected::Found(c, mint) => {
                         self.record(part, c, false).await?;
+                        if let Some(tx) = mint {
+                            self.note_reported_mint(part, tx);
+                        }
                         Ok(())
                     }
                     Selected::Pending => {
@@ -477,7 +482,10 @@ impl Sweeper {
         match answer {
             Ok(MessagesAnswer::Messages(list)) => {
                 match select_message(&list, &burn_message, Some(nonce)) {
-                    Selected::Found(c) => {
+                    Selected::Found(c, mint) => {
+                        if let Some(tx) = mint {
+                            self.note_reported_mint(part, tx);
+                        }
                         let new = (c.message.to_string(), c.attestation.to_string());
                         let changed = new != (att.message.clone(), att.attestation.clone())
                             || c.expiration_block.unwrap_or_default() != att.expiration_block;
@@ -533,8 +541,9 @@ fn goes_backwards(stored: &AttestationRecord, new: &CompleteMessage) -> bool {
 /// What an answer holds for one burn.
 enum Selected<'a> {
     /// Exactly one complete message that is the burn's own (and has the nonce
-    /// asked for, when one was).
-    Found(&'a CompleteMessage),
+    /// asked for, when one was), with the mint transaction the API reports for
+    /// it (`destinationMintTxHash`), if any: the mint lookup checks that first.
+    Found(&'a CompleteMessage, Option<B256>),
     /// Messages known but not attested yet, and none usable.
     Pending,
     /// Complete messages that are not the burn's, or are ambiguous: never recorded.
@@ -546,7 +555,7 @@ fn select_message<'a>(
     burn_message: &[u8],
     nonce: Option<B256>,
 ) -> Selected<'a> {
-    let mut found: Vec<&CompleteMessage> = Vec::new();
+    let mut found: Vec<(&CompleteMessage, Option<B256>)> = Vec::new();
     let mut refusals: Vec<String> = Vec::new();
     let mut pending = false;
     for m in list {
@@ -558,12 +567,12 @@ fn select_message<'a>(
             continue;
         }
         match matches_burn(burn_message, c) {
-            Ok(()) => found.push(c),
+            Ok(()) => found.push((c, m.destination_mint_tx_hash)),
             Err(why) => refusals.push(why),
         }
     }
     match found.len() {
-        1 => Selected::Found(found[0]),
+        1 => Selected::Found(found[0].0, found[0].1),
         0 if refusals.is_empty() => Selected::Pending,
         0 if pending => Selected::Pending,
         0 => Selected::Refused(format!(

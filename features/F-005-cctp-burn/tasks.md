@@ -16,22 +16,36 @@
 - T-005-05 Parts in flight in what a deposit is owed, in the reservation and in `REQ-SW-3`; the `burned` state.
   Every part but an abandoned one counts as paid, `landed` included. `burned` is a stored deposit status: nothing
   left to burn and every part burned, attested or minted. A burned deposit leaves the sweeper's plan, which
-  releases a whole-balance `others` sweep at its address; nothing but its mints moves it on (T-005-08 marks it
-  swept, and must then stop counting a minted part whose mint it records as a sweep, or that amount is paid
+  releases a whole-balance `others` sweep at its address; nothing but its mints moves it on (T-005-10 marks it
+  swept with its `deposit_swept`; T-005-08 records each mint on its part, never as a sweep, so no amount is paid
   twice). A deposit whose only cover is a `landed` part stays where it is, for an operator.
 - T-005-06 Sender check: two endpoints, one stored verdict, 7702; `contract_sender` and `sender_unchecked`.
 - T-005-07 Attestation client: timing, 404 and empty answers, the 5-minute 429 pause, re-attestation. Done
   (`attestation_client.rs`, `sweeper_attest.rs`): a part's first poll is 10 minutes after its stored `accepted_at`,
   so no migration; a `Malformed` or foreign answer is logged and retried (no alert kind exists); a message within
   100 destination blocks of a non-zero `expirationBlock` is re-attested, and a refusal only logged.
-- T-005-08 Mint lookup and the coordinate between `MessageReceived` logs; batched relays by others.
-  - [ ] A minted part stops counting in `remaining_owed` once its mint is recorded as the deposit's sweep, so its
-    amount is never paid twice (a recorded sweep and a part).
-  - [ ] A `burned` deposit whose every part is minted moves to `swept`.
+- T-005-08 Mint lookup and the coordinate between `MessageReceived` logs; batched relays by others. Done
+  (`sweeper_mint.rs`): the mint the API reported (kept in memory from the answers the attestation leg already
+  reads; no extra request), then `usedNonces` and `MessageReceived` by nonce in ranges of 1,000 blocks from the
+  burn's `dest_head` to the destination's detection height (at most 10 ranges per part per pass); an unused nonce
+  is left `attested`. A mint passes only at or below that height, and its body must match the part's in every
+  field the burn fixed (`expirationBlock` and `feeExecuted` may differ: an earlier attestation of the nonce may be
+  relayed); the recorded amount is what was minted, the burn less the fee executed (never short while `max_fee` is
+  0). The destination's `block_offset_from_head` is passed with its provider.
+  - [x] A minted part's amount is never paid twice: the mint and its coordinate are recorded on the part
+    (`record_cctp_mint`), never as a row of `sweeps`, so a `cctp_burn` deposit's sweep record is its minted parts
+    and `remaining_owed` counts each part once. A deposit with both a recorded sweep and a part not abandoned is
+    refused there (an error, not an amount). T-005-10 builds `sweeps[]` from the minted parts.
+  - Moved to T-005-10: a `burned` deposit whose every part is minted moves to `swept`. Marking it swept with no
+    outbox row would break `REQ-WH-7`, and its only webhook is `deposit_swept` 1.1.0, which is gated (`REQ-WH-12`).
+    Until then such a deposit stays `burned`, settled by its mints, and its every-part-minted moment is logged.
 - T-005-09 Relayer (faucet index 1): the relay loop, relay intents, simulation before signing, per-part backoff and
   `relay_failing`, `usedNonces` and expiry before every resend, re-attestation with a fee bump, and its gas through
   `ensure_gas`.
 - T-005-10 `deposit_swept` 1.1.0: the fields, the top-level `sweep_tx_hash`, the contract test and notify delivery.
+  - [ ] A `burned` deposit whose every part is minted moves to `swept`, in the same transaction as its
+    `deposit_swept` outbox rows (registration and notify URL), its `sweeps[]` built from the minted parts (moved
+    here from T-005-08).
 - T-005-11 `cctp_unminted`, then a read-only fork test against the deployed contracts; settle the unverified points
   in `plan.md`.
 - T-005-12 Rollout gate: consumers confirm 1.1.0. Then a test deposit on Base in the test environment (the owner
