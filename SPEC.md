@@ -1,6 +1,6 @@
 # evmhot — System Specification
 
-**Version:** 0.2.8 · **Status:** draft for review · **Owner:** @pandres95
+**Version:** 0.2.9 · **Status:** draft for review · **Owner:** @pandres95
 
 ## 0. How to read this document
 
@@ -16,6 +16,7 @@ yet are marked **(not built)**, and `PLAN.md` §4 names the feature that builds 
 | Version | Date | Change |
 |---|---|---|
 | 0.1.0 | 2026-11-09 | The service as it ran: registration, detection, sweeps, faucet, webhooks, store, API |
+| 0.2.9 | 2026-11-30 | Amendment 0008, revision R1: a part stops being relayed after 5 mined reverts until it is re-attested or relayed by someone else; a relay intent sent to review pauses that relayer and raises `sweep_review`; a relayer refuses to start when the deposit and faucet mnemonics derive the same address |
 | 0.2.8 | 2026-11-26 | Amendment 0008 **(not built)**: the `cctp_burn` target kind (Base USDC burned over CCTP V2 and minted to the Polygon reserve), the sender check before a burn, the relayer key, `deposit_swept` 1.1.0 |
 | 0.2.7 | 2026-11-26 | Repair: restores §6.2, §6.3, `REQ-DT-9` and the withdrawn `REQ-DT-10`, which the 0.2.5 edit dropped; 0006's retry rule becomes `REQ-DT-11`; adds `REQ-FC-3` |
 | 0.2.6 | 2026-11-23 | Amendment 0007: `faucet_low` when a faucet's balance is below its network's floor |
@@ -129,7 +130,9 @@ One process. For each configured network it runs a **monitor** and a **sweeper**
   any registration exists.
 - `REQ-KY-5` The **relayer**, which relays `cctp_burn` mints (`REQ-SW-18`), is the faucet mnemonic's
   address at index 1. It pays only for relays, and the faucet tops it up on the destination (`REQ-FC-1`). Exactly one
-  process may use a relayer key, so environments MUST use different faucet mnemonics. (Amendment 0008.)
+  process may use a relayer key, so environments MUST use different faucet mnemonics. When a relayer is configured,
+  evmhot refuses to start if the deposit mnemonic derives the relayer's address at index 1, so a relayer is never a
+  deposit address. (Amendment 0008, R1.)
 
 ### 5.2 Registration
 
@@ -313,7 +316,11 @@ One process. For each configured network it runs a **monitor** and a **sweeper**
     open relay intent per relayer, oldest ready part first. An intent's part never changes.
   - **Before a relay intent's first signature**, evmhot simulates it and signs nothing that would revert; a re-sign at
     an existing intent's nonce is never refused for that. Each simulated or mined revert
-    backs that part off (1 minute doubling to 60), and the fifth raises `relay_failing`, then hourly.
+    backs that part off (1 minute doubling to 60), and the fifth raises `relay_failing`, then hourly. After 5 mined
+    reverts carrying the part's current attestation, evmhot relays that part no more until it is re-attested or
+    someone else relays it (amendment 0008 R1); the count is kept in the store, so a restart does not reset it.
+  - **A relay intent sent to review** (its nonce used by a transaction evmhot did not record) raises `sweep_review`,
+    then hourly, and pauses that network's relayer until restart (amendment 0008 R1).
   - **Before any relay rebroadcast or re-sign**, evmhot reads `usedNonces` and the message's `expirationBlock`. If the
     nonce is used, the part settles from that mint and the open relay is left to be mined and revert. If the message
     has expired or expires within 100 blocks, evmhot re-attests it (`POST /v2/reattest/{nonce}`) and re-signs at the
