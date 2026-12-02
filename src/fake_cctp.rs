@@ -192,6 +192,8 @@ pub struct CctpChain {
     pub chain_id: u64,
     pub local_domain: u32,
     pub dep: Deployment,
+    /// Seconds between the timestamps of blocks (2 by default).
+    pub secs_per_block: u64,
     blocks: Vec<Block>,
     state: State,
     pending: Vec<Pending>,
@@ -266,6 +268,7 @@ impl CctpChain {
             chain_id,
             local_domain,
             dep,
+            secs_per_block: 2,
             blocks: vec![genesis],
             state: State::default(),
             pending: vec![],
@@ -1249,7 +1252,7 @@ impl CctpChain {
             "size": "0x0",
             "gasLimit": "0x1c9c380",
             "gasUsed": "0x0",
-            "timestamp": format!("0x{:x}", 1_700_000_000 + b.number * 2),
+            "timestamp": format!("0x{:x}", 1_700_000_000 + b.number * self.secs_per_block),
             "transactions": [],
             "uncles": []
         })

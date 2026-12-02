@@ -73,7 +73,7 @@
 //! schedule is, and the review pause. A restart forgets them; the cap above
 //! does not.
 
-use super::{Sweeper, GONE_BLOCKS_TO_REVIEW, GONE_SECS_TO_REVIEW, REPRICE_AFTER_PASSES};
+use super::{Sweeper, Window, GONE_BLOCKS_TO_REVIEW, GONE_SECS_TO_REVIEW, REPRICE_AFTER_PASSES};
 use crate::cctp_abi::IMessageTransmitterV2;
 use crate::config::{ChainConfig, TargetKind};
 use crate::db::{CctpPart, IntentTx, NewRelayIntent, PartState, RelayIntent};
@@ -860,8 +860,13 @@ impl Sweeper {
                 .db
                 .blocking(move |db| db.note_cctp_relay_nonce_used_block(id, block))
                 .await?;
+            let w = Window {
+                kind: "relay",
+                id,
+                deposit: &part.deposit_key,
+            };
             if self
-                .window_over(first, block, GONE_BLOCKS_TO_REVIEW, GONE_SECS_TO_REVIEW)
+                .window_over(&w, first, block, GONE_BLOCKS_TO_REVIEW, GONE_SECS_TO_REVIEW)
                 .await
             {
                 self.close_for_review(relayer, intent, &part, nonce, &newest)

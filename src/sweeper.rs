@@ -87,6 +87,8 @@ pub struct Sweeper {
     relayer: Option<relay_leg::Relayer>,
     /// Each part's relay reverts and backoff (`REQ-SW-18`). In memory.
     relay_memory: std::sync::Mutex<relay_leg::RelayMemory>,
+    /// The windows' start timestamps and alert times (`REQ-SW-13`). In memory.
+    window_memory: std::sync::Mutex<WindowMemory>,
     /// When a `burned` deposit's settlement last logged why it was held back,
     /// by deposit and reason (`sweeper_swept.rs`): at most hourly. In memory.
     settle_holds: std::sync::Mutex<HashMap<(String, &'static str), std::time::Instant>>,
@@ -154,6 +156,28 @@ const REPRICE_AFTER_PASSES: u64 = 10;
 const GONE_BLOCKS_TO_REVIEW: u64 = 64;
 /// 64 blocks of 2 s: the least time the nonce must have been used (REQ-SW-13).
 const GONE_SECS_TO_REVIEW: u64 = 128;
+/// When a window's timestamps cannot be read: `sweep_stuck` after this many
+/// times its blocks, and a close on blocks alone after `WINDOW_FALLBACK_FACTOR`.
+const WINDOW_ALERT_FACTOR: u64 = 2;
+const WINDOW_FALLBACK_FACTOR: u64 = 10;
+const WINDOW_ALERT_REPEAT: Duration = Duration::from_secs(3600);
+
+/// Which window is being judged: its kind (`review`, `watch`, `relay`), its
+/// intent's id and the deposit it names in logs.
+pub(super) struct Window<'a> {
+    pub kind: &'static str,
+    pub id: i64,
+    pub deposit: &'a str,
+}
+
+/// What the windows remember between passes. In memory, no migration.
+#[derive(Default)]
+pub(super) struct WindowMemory {
+    /// The start block's timestamp, by window kind, intent and start block.
+    starts: HashMap<(&'static str, i64, u64), u64>,
+    /// When `sweep_stuck` was last raised for a window.
+    alerted: HashMap<(&'static str, i64), std::time::Instant>,
+}
 /// How long a `review_gone` intent keeps being watched for a late receipt before
 /// its review is final (and the operator may release the deposits). The watch
 /// also needs `GONE_WATCH_SECS` seconds.
@@ -219,6 +243,7 @@ impl Sweeper {
             mint_lookup: std::sync::Mutex::new(mint_leg::MintLookup::default()),
             relayer: None,
             relay_memory: std::sync::Mutex::new(relay_leg::RelayMemory::default()),
+            window_memory: std::sync::Mutex::new(WindowMemory::default()),
             settle_holds: std::sync::Mutex::new(HashMap::new()),
             unminted: std::sync::Mutex::new(unminted_leg::Unminted::default()),
             #[cfg(test)]
@@ -640,7 +665,8 @@ impl Sweeper {
     /// Sweeps sent to review because their nonce was used and no receipt showed
     /// are still watched: a receipt that was only late settles them through the
     /// normal path, and their deposits go back to `detected` (they were never
-    /// really lost). After `GONE_WATCH_BLOCKS` with nothing, the review is final.
+    /// really lost). After `GONE_WATCH_BLOCKS` blocks and `GONE_WATCH_SECS` seconds
+    /// with nothing, the review is final.
     async fn recheck_review_gone(&self) -> Result<()> {
         let intents = {
             let c = self.chain.name.clone();
@@ -681,38 +707,110 @@ impl Sweeper {
     }
 
     /// REQ-SW-13: a window counted in blocks ends only when `blocks` blocks have
-    /// passed from `from` to `to` AND the timestamps of those two blocks are at
-    /// least `secs` apart, so a chain with fast blocks does not shorten it. The
-    /// timestamps are read only once the block count is reached. If either read
-    /// fails (or the block is not served), the window is not over this pass.
-    pub(super) async fn window_over(&self, from: u64, to: u64, blocks: u64, secs: u64) -> bool {
-        if to.saturating_sub(from) < blocks {
+    /// passed from `from` to the head AND the seconds between the timestamp of
+    /// `from` and that of the latest block are at least `secs`, so a chain with
+    /// fast blocks does not shorten it. The timestamps are read only once the
+    /// block count is reached. If a read fails (or a block is not served), the
+    /// window is not over this pass, with two bounds: after `WINDOW_ALERT_FACTOR`
+    /// times the blocks it raises `sweep_stuck` (hourly), and after
+    /// `WINDOW_FALLBACK_FACTOR` times the blocks it ends on blocks alone.
+    pub(super) async fn window_over(
+        &self,
+        w: &Window<'_>,
+        from: u64,
+        head: u64,
+        blocks: u64,
+        secs: u64,
+    ) -> bool {
+        let passed = head.saturating_sub(from);
+        if passed < blocks {
             return false;
         }
-        match self.block_seconds(from, to).await {
-            Ok(elapsed) => elapsed >= secs,
+        let over = match self.window_elapsed(w, from).await {
+            Ok((latest, elapsed)) => latest.saturating_sub(from) >= blocks && elapsed >= secs,
             Err(e) => {
                 warn!(
-                    "[{}] window from block {from} to {to}: timestamps unavailable, window stays open: {e:?}",
-                    self.chain.name
+                    "[{}] {} window of {}: timestamps unavailable, window stays open: {e:?}",
+                    self.chain.name, w.kind, w.deposit
                 );
-                false
+                if passed >= blocks.saturating_mul(WINDOW_FALLBACK_FACTOR) {
+                    warn!(
+                        "[{}] {} window of {}: {passed} blocks with no readable timestamp, closing on blocks alone",
+                        self.chain.name, w.kind, w.deposit
+                    );
+                    true
+                } else {
+                    if passed >= blocks.saturating_mul(WINDOW_ALERT_FACTOR) {
+                        self.alert_window_unreadable(w, passed);
+                    }
+                    false
+                }
             }
+        };
+        if over {
+            let mut m = self.window_memory.lock().unwrap();
+            m.starts.remove(&(w.kind, w.id, from));
+            m.alerted.remove(&(w.kind, w.id));
         }
+        over
     }
 
-    /// Seconds between the timestamps of blocks `from` and `to`.
-    async fn block_seconds(&self, from: u64, to: u64) -> Result<u64> {
-        let ts = |n: u64| async move {
-            let block = self
-                .provider
-                .get_block_by_number(alloy::eips::BlockNumberOrTag::Number(n), false)
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("block {n} is not available from this endpoint"))?;
-            Ok::<u64, anyhow::Error>(block.header.timestamp)
+    /// Seconds from block `from` to the latest block, and the latest block's
+    /// own number. The latest block is fetched once and its own number and
+    /// timestamp are used: asking for the head's number again can return null on
+    /// a load-balanced RPC. The start's timestamp is kept in memory, by intent
+    /// and start block, so it is read once.
+    async fn window_elapsed(&self, w: &Window<'_>, from: u64) -> Result<(u64, u64)> {
+        use alloy::eips::BlockNumberOrTag;
+        let key = (w.kind, w.id, from);
+        let cached = self.window_memory.lock().unwrap().starts.get(&key).copied();
+        let start = match cached {
+            Some(t) => t,
+            None => {
+                let t = self
+                    .provider
+                    .get_block_by_number(BlockNumberOrTag::Number(from), false)
+                    .await?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("block {from} is not available from this endpoint")
+                    })?
+                    .header
+                    .timestamp;
+                self.window_memory.lock().unwrap().starts.insert(key, t);
+                t
+            }
         };
-        let (start, end) = (ts(from).await?, ts(to).await?);
-        Ok(end.saturating_sub(start))
+        let latest = self
+            .provider
+            .get_block_by_number(BlockNumberOrTag::Latest, false)
+            .await?
+            .ok_or_else(|| {
+                anyhow::anyhow!("the latest block is not available from this endpoint")
+            })?;
+        let number = latest
+            .header
+            .number
+            .ok_or_else(|| anyhow::anyhow!("the latest block has no number"))?;
+        Ok((number, latest.header.timestamp.saturating_sub(start)))
+    }
+
+    /// `sweep_stuck` (the closest existing kind) for a window whose timestamps
+    /// cannot be read although its blocks passed twice over; hourly.
+    fn alert_window_unreadable(&self, w: &Window<'_>, passed: u64) {
+        let now = std::time::Instant::now();
+        {
+            let mut m = self.window_memory.lock().unwrap();
+            if let Some(t) = m.alerted.get(&(w.kind, w.id)) {
+                if now.duration_since(*t) < WINDOW_ALERT_REPEAT {
+                    return;
+                }
+            }
+            m.alerted.insert((w.kind, w.id), now);
+        }
+        error!(
+            "EVMHOT_ALERT kind=sweep_stuck network={} deposit={}:{} tx=- ({} window: {passed} blocks passed, block timestamps unreadable; closes on blocks alone at {}x)",
+            self.chain.name, self.chain.name, w.deposit, w.kind, WINDOW_FALLBACK_FACTOR
+        );
     }
 
     async fn recheck_one_gone(&self, intent: &SweepIntent, block: Option<u64>) -> Result<()> {
@@ -723,8 +821,19 @@ impl Sweeper {
             Found::None => {
                 // `gone_block` is when the review began (set with the state).
                 if let Some(block) = block {
+                    let w = Window {
+                        kind: "watch",
+                        id: intent.id,
+                        deposit: intent.keys.first().map_or("-", |k| k.as_str()),
+                    };
                     if self
-                        .window_over(intent.gone_block, block, GONE_WATCH_BLOCKS, GONE_WATCH_SECS)
+                        .window_over(
+                            &w,
+                            intent.gone_block,
+                            block,
+                            GONE_WATCH_BLOCKS,
+                            GONE_WATCH_SECS,
+                        )
                         .await
                     {
                         let id = intent.id;
@@ -1353,8 +1462,13 @@ impl Sweeper {
                 .db
                 .blocking(move |db| db.note_nonce_used_block(id, block))
                 .await?;
+            let w = Window {
+                kind: "review",
+                id,
+                deposit: intent.keys.first().map_or("-", |k| k.as_str()),
+            };
             if self
-                .window_over(first, block, GONE_BLOCKS_TO_REVIEW, GONE_SECS_TO_REVIEW)
+                .window_over(&w, first, block, GONE_BLOCKS_TO_REVIEW, GONE_SECS_TO_REVIEW)
                 .await
             {
                 self.send_to_review(

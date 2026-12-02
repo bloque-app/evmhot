@@ -96,14 +96,14 @@ included, goes through a sweep intent:
    waiting passes, it is re-signed **at the same nonce** with both fee fields raised by at least 10% (or to the
    current estimate), the new hash is stored next to the old, and it is broadcast; at most one of them can land. If
    the nonce is used and none of our hashes has a receipt, it waits: receipt indexing on a public or load-balanced RPC
-   can lag the nonce. Only after 64 blocks and 128 seconds (by block timestamps) past the nonce first being seen used does it conclude that something outside
+   can lag the nonce. Only after 64 blocks and 128 seconds (by block timestamps; about 640 blocks on Base, about 85 on Polygon) past the nonce first being seen used does it conclude that something outside
    evmhot used the key, and send the deposits to review (`review_gone`). That verdict is still **watched**: every pass
    reads the receipts of such intents, and if one of our hashes shows up the sweep is recorded through the normal path,
    the deposits go back to `detected` in the same transaction (as do the address's deposits of that token that went to
    `balance_shortfall` while the sweep's amount was reserved), and `EVMHOT_ALERT kind=review_self_resolved` is raised
    once, only when the receipt really matches the plan. The deposits of a watched intent are never planned, whatever
    their status. A watched intent that cannot be read this pass (an RPC error, a damaged stored hash) is logged and
-   skipped; it does not stop the rest. The operator's retry is refused until the watch ends: 5,000 blocks and 10,000 seconds counted from
+   skipped; it does not stop the rest. The operator's retry is refused until the watch ends: 5,000 blocks and 10,000 seconds (about 50,000 blocks on Base, about 6,667 on Polygon; if the timestamps cannot be read, `sweep_stuck` at twice the blocks and an end on blocks alone at ten times) counted from
    when the review began (the "nonce used" verdict), not from the nonce first being seen used. Only an intent that was never signed (a crash before signing) is
    dropped. A sweep that sits unmined with its nonce free raises `EVMHOT_ALERT kind=sweep_stuck` once after 30 minutes
    (it is still rebroadcast and, if underpriced, repriced).
