@@ -950,6 +950,27 @@ impl Db {
         }
     }
 
+    /// Sends an open relay intent to review: it is watched for a late receipt
+    /// (`review_gone`) from `block`. False when it was not open (`pending`).
+    pub fn mark_cctp_relay_review_gone(&self, id: i64, block: u64) -> Result<bool> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.mark_cctp_relay_review_gone(id, block),
+            DbInner::Postgres(p) => p.mark_cctp_relay_review_gone(id, block),
+        }
+    }
+
+    /// The relay intents of a destination in one state, oldest first.
+    pub fn cctp_relay_intents_in_state(
+        &self,
+        chain: &str,
+        state: &str,
+    ) -> Result<Vec<RelayIntent>> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.cctp_relay_intents_in_state(chain, state),
+            DbInner::Postgres(p) => p.cctp_relay_intents_in_state(chain, state),
+        }
+    }
+
     pub fn open_cctp_relay_intent(&self, chain: &str) -> Result<Option<RelayIntent>> {
         match self.inner.as_ref() {
             DbInner::Sqlite(s) => s.open_cctp_relay_intent(chain),

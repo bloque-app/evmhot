@@ -65,15 +65,25 @@
 //!   (`REQ-SW-13`). It is repriced after 10 waiting passes when either fee
 //!   field is below the network's estimate.
 //! - **Review.** A relayer nonce used by a transaction that is not ours for 64
-//!   blocks closes the intent `review`, raises `sweep_review` and pauses the
-//!   relayer on that network until restart (`INV-9`: another process signs
-//!   with the key).
+//!   blocks (and 128 s) sends the intent to review (`review_gone`), raises
+//!   `sweep_review` and pauses the relayer on that network until restart
+//!   (`INV-9`: another process signs with the key).
+//! - **The watch after review** (`REQ-SW-13`). A reviewed intent is watched for
+//!   5,000 blocks and 10,000 s from the verdict: every pass reads the receipts
+//!   of its transactions, and one at or below the detection height closes it
+//!   as above (`succeeded`, or `failed` and counted). That receipt shows the
+//!   nonce was ours, so it also lifts the pause its review set. With no
+//!   receipt by the end of the watch, the intent closes `review` for good and
+//!   the pause stays until restart.
 //!
 //! **In memory.** Each part's failure count and backoff, as the attestation
 //! schedule is, and the review pause. A restart forgets them; the cap above
 //! does not.
 
-use super::{Sweeper, Window, GONE_BLOCKS_TO_REVIEW, GONE_SECS_TO_REVIEW, REPRICE_AFTER_PASSES};
+use super::{
+    Sweeper, Window, GONE_BLOCKS_TO_REVIEW, GONE_SECS_TO_REVIEW, GONE_WATCH_BLOCKS,
+    GONE_WATCH_SECS, REPRICE_AFTER_PASSES,
+};
 use crate::cctp_abi::IMessageTransmitterV2;
 use crate::config::{ChainConfig, TargetKind};
 use crate::db::{CctpPart, IntentTx, NewRelayIntent, PartState, RelayIntent};
@@ -189,6 +199,8 @@ pub(super) struct RelayMemory {
 }
 
 struct Paused {
+    /// The relay intent whose review paused the relayer.
+    intent: i64,
     alert: String,
     alerted_at: u64,
 }
@@ -349,6 +361,9 @@ impl Sweeper {
         let Some(relayer) = self.relayer.as_ref() else {
             return Ok(());
         };
+        // Reviewed relay intents are watched even while the relayer is paused:
+        // a late receipt of ours may lift the pause.
+        self.watch_reviewed_relays().await?;
         if self.relay_paused() {
             return Ok(());
         }
@@ -869,7 +884,7 @@ impl Sweeper {
                 .window_over(&w, first, block, GONE_BLOCKS_TO_REVIEW, GONE_SECS_TO_REVIEW)
                 .await
             {
-                self.close_for_review(relayer, intent, &part, nonce, &newest)
+                self.close_for_review(relayer, intent, &part, nonce, &newest, block)
                     .await?;
                 return Ok(Step::Closed);
             }
@@ -963,8 +978,10 @@ impl Sweeper {
     }
 
     /// The relayer's nonce was used by a transaction that is not ours for 64
-    /// blocks (`INV-9`): the intent closes `review`, `sweep_review` is raised,
-    /// and the relayer on this network pauses until restart.
+    /// blocks (`INV-9`): the intent goes to review (`review_gone`, watched from
+    /// `block` for a late receipt of ours, [`Self::watch_reviewed_relays`]),
+    /// `sweep_review` is raised, and the relayer on this network pauses until
+    /// restart, or until that receipt shows the nonce was ours.
     async fn close_for_review(
         &self,
         relayer: &Relayer,
@@ -972,10 +989,11 @@ impl Sweeper {
         part: &CctpPart,
         nonce: u64,
         newest: &IntentTx,
+        block: u64,
     ) -> Result<()> {
         let id = intent.id;
         self.db
-            .blocking(move |db| db.close_cctp_relay_intent(id, "review"))
+            .blocking(move |db| db.mark_cctp_relay_review_gone(id, block))
             .await?;
         let alert = format!(
             "EVMHOT_ALERT kind=sweep_review network={} deposit={}:{} tx={} relay intent {id} of part {}: relayer {} nonce {nonce} was used by a transaction that is not one of ours (INV-9); the relayer on {} is paused until restart",
@@ -989,10 +1007,114 @@ impl Sweeper {
         );
         error!("{alert}");
         self.relay_memory.lock().unwrap().paused = Some(Paused {
+            intent: id,
             alert,
             alerted_at: self.now_secs(),
         });
         Ok(())
+    }
+
+    /// `REQ-SW-13`: a relay intent sent to review is watched for
+    /// `GONE_WATCH_BLOCKS` blocks and `GONE_WATCH_SECS` seconds from the
+    /// verdict, as a sweep's is. Every pass reads the receipts of its
+    /// transactions, each intent on its own. A receipt at or below the detection
+    /// height closes it as any relay's does (`succeeded`: the mint lookup then
+    /// records the mint; `failed`: the revert is counted). That receipt shows
+    /// the nonce was ours, so it lifts the pause this intent set (amendment
+    /// 0008 R1). With none by the end of the watch, the review is final (`review`)
+    /// and the pause stays until restart.
+    async fn watch_reviewed_relays(&self) -> Result<()> {
+        let intents = {
+            let c = self.chain.name.clone();
+            self.db
+                .blocking(move |db| db.cctp_relay_intents_in_state(&c, "review_gone"))
+                .await?
+        };
+        if intents.is_empty() {
+            return Ok(());
+        }
+        // Without the head block the end of the watch cannot be judged this
+        // pass; late receipts are still looked for.
+        let head = match self.provider.get_block_number().await {
+            Ok(b) => Some(b),
+            Err(e) => {
+                warn!(
+                    "[{}] watched relays: block number unavailable: {e:?}",
+                    self.chain.name
+                );
+                None
+            }
+        };
+        for intent in intents {
+            if let Err(e) = self.watch_one_relay(&intent, head).await {
+                warn!(
+                    "[{}] watched relay {} skipped this pass: {e:#}",
+                    self.chain.name, intent.id
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn watch_one_relay(&self, intent: &RelayIntent, head: Option<u64>) -> Result<()> {
+        let part = {
+            let pid = intent.part_id;
+            self.db
+                .blocking(move |db| db.get_cctp_part(pid))
+                .await?
+                .ok_or_else(|| anyhow!("relay intent {} names no part", intent.id))?
+        };
+        if let Some((tx, receipt)) = self.find_relay_receipt(intent).await? {
+            let applied = self
+                .apply_relay_receipt(intent, &part, &tx, &receipt)
+                .await?;
+            if applied.is_some() {
+                self.lift_relay_pause(intent.id, &tx.hash);
+            }
+            return Ok(());
+        }
+        let Some(head) = head else {
+            return Ok(());
+        };
+        let w = Window {
+            kind: "relay_watch",
+            id: intent.id,
+            deposit: &part.deposit_key,
+        };
+        if self
+            .window_over(
+                &w,
+                intent.gone_block,
+                head,
+                GONE_WATCH_BLOCKS,
+                GONE_WATCH_SECS,
+            )
+            .await
+        {
+            let id = intent.id;
+            self.db
+                .blocking(move |db| db.close_cctp_relay_intent(id, "review"))
+                .await?;
+            info!(
+                "[{}] relay intent {} of part {} of deposit {}: no receipt of ours turned up in the watch; the review is final",
+                self.chain.name, intent.id, part.part_index, part.deposit_key
+            );
+        }
+        Ok(())
+    }
+
+    /// Lifts the pause set by `intent_id`'s review: its own transaction was
+    /// mined at the nonce, so no other process used it. A pause set by another
+    /// intent stays.
+    fn lift_relay_pause(&self, intent_id: i64, tx: &str) {
+        let mut m = self.relay_memory.lock().unwrap();
+        if m.paused.as_ref().is_some_and(|p| p.intent == intent_id) {
+            m.paused = None;
+            info!(
+                "[{}] relay intent {intent_id}: its own transaction {tx} was mined at the relayer's nonce, so no other process used it; the relayer is no longer paused",
+                self.chain.name
+            );
+        }
     }
 
     /// `REQ-SW-13` for an unmined relay with its nonce free: `sweep_stuck`
