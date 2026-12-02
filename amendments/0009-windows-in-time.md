@@ -1,6 +1,8 @@
 # Amendment 0009 — sweep windows count seconds as well as blocks
 
-**Status:** applied to `SPEC.md` 0.2.10, built.
+**Status:** applied to `SPEC.md` 0.2.10, built, on the default of the owner's decision form row `d-base-block-time`
+(1 Dec): every option but "Discuss first" includes time-based windows; the owner can overrule it there. Base's
+detection offset, the row's other half, is a configuration change and waits on the owner's answer.
 **Target:** `SPEC.md` 0.2.9
 **Date:** 2026-12-01
 **Rulings applied:** none new. This keeps the intent of `REQ-SW-13` (amendment 0004) on a chain whose blocks got
