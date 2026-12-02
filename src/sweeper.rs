@@ -149,11 +149,17 @@ const MAX_SWEEP_RETRIES: u64 = 5;
 const REPRICE_AFTER_PASSES: u64 = 10;
 /// Blocks a sweep's nonce must have been used, with no receipt for any of our
 /// hashes, before the deposits go to review: receipt indexing on a public or
-/// load-balanced RPC can lag the nonce for a while.
+/// load-balanced RPC can lag the nonce for a while. The window also needs
+/// `GONE_SECS_TO_REVIEW` seconds, so a fast chain does not shorten it.
 const GONE_BLOCKS_TO_REVIEW: u64 = 64;
+/// 64 blocks of 2 s: the least time the nonce must have been used (REQ-SW-13).
+const GONE_SECS_TO_REVIEW: u64 = 128;
 /// How long a `review_gone` intent keeps being watched for a late receipt before
-/// its review is final (and the operator may release the deposits).
+/// its review is final (and the operator may release the deposits). The watch
+/// also needs `GONE_WATCH_SECS` seconds.
 const GONE_WATCH_BLOCKS: u64 = 5_000;
+/// 5,000 blocks of 2 s (REQ-SW-13).
+const GONE_WATCH_SECS: u64 = 10_000;
 /// Seconds a sweep may sit unmined with its nonce free before `sweep_stuck`.
 const STUCK_AFTER_SECS: u64 = 30 * 60;
 /// Outbox key (the `event` column) of the copy of `deposit_swept` sent to a
@@ -674,6 +680,41 @@ impl Sweeper {
         Ok(())
     }
 
+    /// REQ-SW-13: a window counted in blocks ends only when `blocks` blocks have
+    /// passed from `from` to `to` AND the timestamps of those two blocks are at
+    /// least `secs` apart, so a chain with fast blocks does not shorten it. The
+    /// timestamps are read only once the block count is reached. If either read
+    /// fails (or the block is not served), the window is not over this pass.
+    pub(super) async fn window_over(&self, from: u64, to: u64, blocks: u64, secs: u64) -> bool {
+        if to.saturating_sub(from) < blocks {
+            return false;
+        }
+        match self.block_seconds(from, to).await {
+            Ok(elapsed) => elapsed >= secs,
+            Err(e) => {
+                warn!(
+                    "[{}] window from block {from} to {to}: timestamps unavailable, window stays open: {e:?}",
+                    self.chain.name
+                );
+                false
+            }
+        }
+    }
+
+    /// Seconds between the timestamps of blocks `from` and `to`.
+    async fn block_seconds(&self, from: u64, to: u64) -> Result<u64> {
+        let ts = |n: u64| async move {
+            let block = self
+                .provider
+                .get_block_by_number(alloy::eips::BlockNumberOrTag::Number(n), false)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("block {n} is not available from this endpoint"))?;
+            Ok::<u64, anyhow::Error>(block.header.timestamp)
+        };
+        let (start, end) = (ts(from).await?, ts(to).await?);
+        Ok(end.saturating_sub(start))
+    }
+
     async fn recheck_one_gone(&self, intent: &SweepIntent, block: Option<u64>) -> Result<()> {
         let (tx, receipt) = match self.find_final_receipt(intent).await? {
             Found::Receipt(tx, receipt) => (tx, receipt),
@@ -682,7 +723,10 @@ impl Sweeper {
             Found::None => {
                 // `gone_block` is when the review began (set with the state).
                 if let Some(block) = block {
-                    if block.saturating_sub(intent.gone_block) >= GONE_WATCH_BLOCKS {
+                    if self
+                        .window_over(intent.gone_block, block, GONE_WATCH_BLOCKS, GONE_WATCH_SECS)
+                        .await
+                    {
                         let id = intent.id;
                         self.db
                             .blocking(move |db| db.move_sweep_intent(id, "review_gone", "review"))
@@ -1309,7 +1353,10 @@ impl Sweeper {
                 .db
                 .blocking(move |db| db.note_nonce_used_block(id, block))
                 .await?;
-            if block.saturating_sub(first) >= GONE_BLOCKS_TO_REVIEW {
+            if self
+                .window_over(first, block, GONE_BLOCKS_TO_REVIEW, GONE_SECS_TO_REVIEW)
+                .await
+            {
                 self.send_to_review(
                     &intent.keys,
                     "sweep_review",

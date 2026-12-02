@@ -524,6 +524,19 @@ impl Chain {
         match method {
             "eth_chainId" => Ok(json!("0x89")),
             "eth_blockNumber" => Ok(json!(format!("0x{:x}", self.block))),
+            // Blocks come every 2 s (REQ-SW-13 reads timestamps).
+            "eth_getBlockByNumber" => {
+                let n = match params[0].as_str() {
+                    Some(h) if h.starts_with("0x") => {
+                        u64::from_str_radix(&h[2..], 16).map_err(|e| (-32602, e.to_string()))?
+                    }
+                    _ => self.block,
+                };
+                let mut b = crate::tests::empty_block_rpc_response()["result"].clone();
+                b["number"] = json!(format!("0x{n:x}"));
+                b["timestamp"] = json!(format!("0x{:x}", 1_700_000_000 + n * 2));
+                Ok(b)
+            }
             "eth_feeHistory" => Ok(json!({
                 "baseFeePerGas": [format!("0x{:x}", self.base_fee), format!("0x{:x}", self.base_fee)],
                 "gasUsedRatio": [0.5],
