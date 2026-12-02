@@ -88,9 +88,10 @@
   - [x] `cctp_unminted` also covers a part whose nonce is used on the destination but whose mint never passes the
     check (T-005-08): the alert names the transaction and why it does not pass, or that no passing mint was found
     up to the detection height. The `error!` and the hourly `warn!` stay.
-  - [ ] Seen by the fork test, not acted on: Base now makes a block about every 0.2 s. Windows counted in Base
-    blocks (for example `GONE_BLOCKS_TO_REVIEW` = 64 and `GONE_WATCH_BLOCKS` = 5,000 in `sweeper.rs`, and each
-    network's `block_offset_from_head`) are ten times shorter in time than at 2 s; for the owner to review.
+  - [~] Seen by the fork test, partly acted on: Base now makes a block about every 0.2 s. The windows in
+    `sweeper.rs` (`GONE_BLOCKS_TO_REVIEW` = 64 and `GONE_WATCH_BLOCKS` = 5,000) now also need 128 s and 10,000 s of
+    block time (amendment 0009). Each network's `block_offset_from_head` is still counted in blocks, ten times
+    shorter in time than at 2 s, and waits on the owner's answer to `d-base-block-time`.
 - T-005-12 Rollout gate: consumers confirm 1.1.0. Then a test deposit on Base in the test environment (the owner
   sends it), then production on the owner's yes. The two Base RPC URLs must be different providers: the load-time
   check compares URL strings only, so two URLs that reach the same node (a trailing slash, a key or a vhost apart)

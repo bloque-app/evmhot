@@ -30,7 +30,7 @@
 //!   height: a success closes it `succeeded` (the mint lookup of
 //!   `sweeper_mint.rs` then finds and records the mint; nothing is recorded
 //!   here), a revert closes it `failed`. With no receipt and the relayer's nonce
-//!   used by something else for 64 blocks, it is closed `review` (`INV-9` is
+//!   used by something else for 64 blocks and 128 s, it is closed `review` (`INV-9` is
 //!   broken: another process signs with the key).
 //! - **Before every rebroadcast or re-sign**, `usedNonces` and the expiry are
 //!   read. A used nonce means another relayer won: the part settles from that
@@ -73,7 +73,7 @@
 //! schedule is, and the review pause. A restart forgets them; the cap above
 //! does not.
 
-use super::{Sweeper, GONE_BLOCKS_TO_REVIEW, REPRICE_AFTER_PASSES};
+use super::{Sweeper, Window, GONE_BLOCKS_TO_REVIEW, GONE_SECS_TO_REVIEW, REPRICE_AFTER_PASSES};
 use crate::cctp_abi::IMessageTransmitterV2;
 use crate::config::{ChainConfig, TargetKind};
 use crate::db::{CctpPart, IntentTx, NewRelayIntent, PartState, RelayIntent};
@@ -860,7 +860,15 @@ impl Sweeper {
                 .db
                 .blocking(move |db| db.note_cctp_relay_nonce_used_block(id, block))
                 .await?;
-            if block.saturating_sub(first) >= GONE_BLOCKS_TO_REVIEW {
+            let w = Window {
+                kind: "relay",
+                id,
+                deposit: &part.deposit_key,
+            };
+            if self
+                .window_over(&w, first, block, GONE_BLOCKS_TO_REVIEW, GONE_SECS_TO_REVIEW)
+                .await
+            {
                 self.close_for_review(relayer, intent, &part, nonce, &newest)
                     .await?;
                 return Ok(Step::Closed);

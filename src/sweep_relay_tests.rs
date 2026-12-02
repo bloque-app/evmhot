@@ -1234,3 +1234,59 @@ async fn req_ky_3_the_relayer_key_is_never_logged_on_error_paths() {
     assert!(!text.contains(&hex), "the relayer key must never be logged");
     assert!(!sign_error.to_lowercase().contains(&hex));
 }
+
+// ------------------------- REQ-SW-13: the relay's review window in seconds
+
+const TIMESTAMPS: &str = "eth_getBlockByNumber";
+
+/// A relay intent whose nonce another process used, seen once: the window's
+/// first block is the head now.
+async fn relay_nonce_taken(w: &World) -> (Relaying, Vec<CctpPart>) {
+    let a = w.attesting();
+    let (_key, parts) = two_parts(w, &a).await;
+    let r = w.relaying(&a).await;
+    w.pass(&r.dest).await;
+    let ours = tx_of(&w.open_relay().unwrap(), 0);
+    {
+        let mut d = w.dst.lock().unwrap();
+        assert!(d.evict(ours));
+        d.inject(r.relayer, Address::repeat_byte(0x42), vec![]);
+        d.mine();
+    }
+    w.pass(&r.dest).await;
+    assert!(w.open_relay().is_some(), "receipts may lag: not yet");
+    (r, parts)
+}
+
+#[tokio::test]
+async fn req_sw_13_a_fast_destination_is_reviewed_after_128_seconds_not_64_blocks() {
+    let w = World::new().await;
+    w.dst.lock().unwrap().secs_per_block = 1;
+    let (r, parts) = relay_nonce_taken(&w).await;
+    w.dst.lock().unwrap().advance(64);
+    w.pass(&r.dest).await;
+    assert_eq!(
+        w.relays_of(parts[0].id)[0].state,
+        "pending",
+        "64 blocks, 64 s"
+    );
+    w.dst.lock().unwrap().advance(64);
+    w.pass(&r.dest).await;
+    assert_eq!(w.relays_of(parts[0].id)[0].state, "review");
+}
+
+#[tokio::test]
+async fn req_sw_13_a_relay_window_stays_open_while_timestamps_cannot_be_read() {
+    let w = World::new().await;
+    let (r, parts) = relay_nonce_taken(&w).await;
+    r.ep.lock()
+        .unwrap()
+        .fail
+        .insert(TIMESTAMPS.into(), (-32000, "header not found".into()));
+    w.dst.lock().unwrap().advance(200);
+    w.pass(&r.dest).await;
+    assert_eq!(w.relays_of(parts[0].id)[0].state, "pending");
+    r.ep.lock().unwrap().fail.remove(TIMESTAMPS);
+    w.pass(&r.dest).await;
+    assert_eq!(w.relays_of(parts[0].id)[0].state, "review");
+}

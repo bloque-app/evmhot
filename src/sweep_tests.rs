@@ -87,6 +87,15 @@ struct Rpc {
     base_fee: Arc<Mutex<u128>>,
     /// The block number `eth_blockNumber` reports.
     block: Arc<Mutex<u64>>,
+    /// Seconds between blocks as `eth_getBlockByNumber` timestamps them (2 by default).
+    secs_per_block: Arc<Mutex<u64>>,
+    /// Numbered `eth_getBlockByNumber` reads served (`latest` is not counted).
+    numbered_block_reads: Arc<AtomicUsize>,
+    /// Numbered reads at or above this block answer null (`latest` still works),
+    /// as a load-balanced node that has not got the head yet.
+    null_from: Arc<Mutex<Option<u64>>>,
+    /// While set, `eth_getBlockByNumber` answers with an error.
+    fail_timestamps: Arc<std::sync::atomic::AtomicBool>,
     /// While set, receipts are not served (an indexer behind the nonce).
     hide_receipts: Arc<std::sync::atomic::AtomicBool>,
     /// While set, `eth_estimateGas` for a plain native transfer reverts.
@@ -147,6 +156,47 @@ impl Rpc {
                 ResponseTemplate::new(200).set_body_json(json!({
                     "jsonrpc": "2.0", "id": 1, "result": format!("0x{b:x}")
                 }))
+            })
+            .mount(&server)
+            .await;
+        let secs_per_block = Arc::new(Mutex::new(2u64));
+        let secs_for_mock = Arc::clone(&secs_per_block);
+        let fail_timestamps = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_for_mock = Arc::clone(&fail_timestamps);
+        let numbered_block_reads = Arc::new(AtomicUsize::new(0));
+        let reads_for_mock = Arc::clone(&numbered_block_reads);
+        let null_from: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+        let null_for_mock = Arc::clone(&null_from);
+        let head_for_blocks = Arc::clone(&block);
+        Mock::given(method("POST"))
+            .and(body_json_contains("eth_getBlockByNumber"))
+            .respond_with(move |req: &wiremock::Request| {
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                if fail_for_mock.load(Ordering::SeqCst) {
+                    return ResponseTemplate::new(200).set_body_json(json!({
+                        "jsonrpc": "2.0", "id": body["id"],
+                        "error": {"code": -32000, "message": "header not found"}
+                    }));
+                }
+                let wanted = body["params"][0].as_str().unwrap();
+                let n = if wanted == "latest" {
+                    *head_for_blocks.lock().unwrap()
+                } else {
+                    let n = u64::from_str_radix(wanted.trim_start_matches("0x"), 16).unwrap();
+                    reads_for_mock.fetch_add(1, Ordering::SeqCst);
+                    if null_for_mock.lock().unwrap().is_some_and(|from| n >= from) {
+                        return ResponseTemplate::new(200).set_body_json(
+                            json!({"jsonrpc": "2.0", "id": body["id"], "result": Value::Null}),
+                        );
+                    }
+                    n
+                };
+                let secs = *secs_for_mock.lock().unwrap();
+                let mut block = crate::tests::empty_block_rpc_response()["result"].clone();
+                block["number"] = json!(format!("0x{n:x}"));
+                block["timestamp"] = json!(format!("0x{:x}", 1_700_000_000 + n * secs));
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"jsonrpc": "2.0", "id": body["id"], "result": block}))
             })
             .mount(&server)
             .await;
@@ -314,9 +364,32 @@ impl Rpc {
             send_calls,
             base_fee,
             block,
+            secs_per_block,
+            numbered_block_reads,
+            null_from,
+            fail_timestamps,
             hide_receipts: hidden,
             native_estimate_fails: native_fails,
         }
+    }
+
+    /// Seconds per block in the timestamps; set before the run, since a
+    /// block's timestamp is its number times this.
+    fn set_secs_per_block(&self, secs: u64) {
+        *self.secs_per_block.lock().unwrap() = secs;
+    }
+
+    /// Numbered block reads from this block up answer null; `latest` still works.
+    fn null_numbered_from(&self, block: u64) {
+        *self.null_from.lock().unwrap() = Some(block);
+    }
+
+    fn numbered_reads(&self) -> usize {
+        self.numbered_block_reads.load(Ordering::SeqCst)
+    }
+
+    fn fail_timestamps(&self, fails: bool) {
+        self.fail_timestamps.store(fails, Ordering::SeqCst);
     }
 
     fn set_block(&self, block: u64) {
@@ -4111,4 +4184,242 @@ async fn a_damaged_watched_intent_does_not_stop_the_chain() {
         1,
         "the damaged one is left as it was"
     );
+}
+
+// ------------------------------- REQ-SW-13: windows count blocks AND seconds
+
+/// An open, signed sweep intent whose nonce another party then uses: after one
+/// more pass its first sighting is block 1000. `secs` is the chain's block time.
+async fn nonce_used_by_another(fx: &Fixture, secs: u64, tx_n: u64) -> (Rpc, Sweeper) {
+    fx.token_deposit("0xaaa", 1, "100", Some(SENDER_A));
+    pending_intent(fx, "0xaaa:1", "100", Some(&sweep_tx(tx_n)));
+    let rpc = Rpc::start(0, vec![sweep_tx(tx_n + 1)], vec![]).await;
+    rpc.set_secs_per_block(secs);
+    let sweeper = fx.sweeper(&rpc, target_for(TOKEN, |_| {}));
+    rpc.set_latest_nonce(1);
+    sweeper.process_deposits_once().await.unwrap(); // first sighting: block 1000
+    (rpc, sweeper)
+}
+
+fn in_review(fx: &Fixture) -> bool {
+    fx.db
+        .get_review_kind(TEST_CHAIN, "0xaaa:1")
+        .unwrap()
+        .is_some()
+}
+
+#[tokio::test]
+async fn req_sw_13_a_fast_chain_is_reviewed_only_after_128_seconds() {
+    let fx = fixture();
+    // 1 s blocks: 64 blocks last 64 s.
+    let (rpc, sweeper) = nonce_used_by_another(&fx, 1, 1301).await;
+    rpc.set_block(1000 + 70);
+    sweeper.process_deposits_once().await.unwrap();
+    assert!(!in_review(&fx), "70 blocks, but only 70 s");
+    rpc.set_block(1000 + 127);
+    sweeper.process_deposits_once().await.unwrap();
+    assert!(!in_review(&fx), "127 s is not 128");
+    rpc.set_block(1000 + 128);
+    sweeper.process_deposits_once().await.unwrap();
+    assert!(in_review(&fx), "128 blocks and 128 s");
+}
+
+#[tokio::test]
+async fn req_sw_13_a_slow_chain_is_reviewed_only_after_64_blocks() {
+    let fx = fixture();
+    // 4 s blocks: 128 s pass in 32 blocks.
+    let (rpc, sweeper) = nonce_used_by_another(&fx, 4, 1303).await;
+    rpc.set_block(1000 + 63);
+    sweeper.process_deposits_once().await.unwrap();
+    assert!(!in_review(&fx), "252 s, but 63 blocks");
+    rpc.set_block(1000 + 64);
+    sweeper.process_deposits_once().await.unwrap();
+    assert!(in_review(&fx));
+}
+
+#[tokio::test]
+async fn req_sw_13_a_timestamp_read_failure_never_closes_the_review_window() {
+    let fx = fixture();
+    let (rpc, sweeper) = nonce_used_by_another(&fx, 2, 1305).await;
+    rpc.fail_timestamps(true);
+    rpc.set_block(1000 + 500);
+    for _ in 0..3 {
+        sweeper.process_deposits_once().await.unwrap();
+    }
+    assert!(
+        !in_review(&fx),
+        "the window stays open while the read fails"
+    );
+    rpc.fail_timestamps(false);
+    sweeper.process_deposits_once().await.unwrap();
+    assert!(in_review(&fx), "closed once the timestamps can be read");
+}
+
+fn watch_is_open(fx: &Fixture) -> bool {
+    fx.db
+        .sweep_intents_in_state(TEST_CHAIN, "review_gone")
+        .unwrap()
+        .len()
+        == 1
+}
+
+#[tokio::test]
+async fn req_sw_13_a_fast_chain_is_watched_for_10000_seconds() {
+    let fx = fixture();
+    fx.token_deposit("0xaaa", 1, "100", Some(SENDER_A));
+    let (rpc, sweeper) = watched_sweep(&fx, &[sweep_tx(1311)], 100).await;
+    rpc.set_secs_per_block(1); // after the verdict: 1 s blocks from here on
+    rpc.set_block(1070 + 5000);
+    sweeper.process_deposits_once().await.unwrap();
+    assert!(watch_is_open(&fx), "5,000 blocks, but only 5,000 s");
+    rpc.set_block(1070 + 9999);
+    sweeper.process_deposits_once().await.unwrap();
+    assert!(watch_is_open(&fx), "9,999 s is not 10,000");
+    rpc.set_block(1070 + 10_000);
+    sweeper.process_deposits_once().await.unwrap();
+    assert!(!watch_is_open(&fx), "the review is final");
+}
+
+#[tokio::test]
+async fn req_sw_13_a_slow_chain_is_watched_for_5000_blocks() {
+    let fx = fixture();
+    fx.token_deposit("0xaaa", 1, "100", Some(SENDER_A));
+    let (rpc, sweeper) = watched_sweep(&fx, &[sweep_tx(1313)], 100).await;
+    rpc.set_secs_per_block(4); // 10,000 s pass in 2,500 blocks
+    rpc.set_block(1070 + 4999);
+    sweeper.process_deposits_once().await.unwrap();
+    assert!(watch_is_open(&fx), "19,996 s, but 4,999 blocks");
+    rpc.set_block(1070 + 5000);
+    sweeper.process_deposits_once().await.unwrap();
+    assert!(!watch_is_open(&fx));
+}
+
+#[tokio::test]
+async fn req_sw_13_a_timestamp_read_failure_never_ends_the_watch() {
+    let fx = fixture();
+    fx.token_deposit("0xaaa", 1, "100", Some(SENDER_A));
+    let (rpc, sweeper) = watched_sweep(&fx, &[sweep_tx(1315)], 100).await;
+    rpc.fail_timestamps(true);
+    rpc.set_block(1070 + 20_000);
+    for _ in 0..3 {
+        sweeper.process_deposits_once().await.unwrap();
+    }
+    assert!(watch_is_open(&fx), "the watch goes on while the read fails");
+    rpc.fail_timestamps(false);
+    sweeper.process_deposits_once().await.unwrap();
+    assert!(!watch_is_open(&fx));
+}
+
+// ----------------- REQ-SW-13: bounds when the timestamps cannot be read
+
+#[derive(Clone, Default)]
+struct LogBuf(Arc<Mutex<Vec<u8>>>);
+impl std::io::Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+    type Writer = LogBuf;
+    fn make_writer(&'a self) -> LogBuf {
+        self.clone()
+    }
+}
+impl LogBuf {
+    fn count(&self, needle: &str) -> usize {
+        String::from_utf8_lossy(&self.0.lock().unwrap())
+            .matches(needle)
+            .count()
+    }
+}
+
+fn capture_logs() -> (LogBuf, tracing::subscriber::DefaultGuard) {
+    let log = LogBuf::default();
+    let guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    (log, guard)
+}
+
+const STUCK: &str = "EVMHOT_ALERT kind=sweep_stuck";
+
+#[tokio::test]
+async fn req_sw_13_unreadable_timestamps_alert_at_twice_the_blocks_and_close_at_ten_times() {
+    let (log, _guard) = capture_logs();
+    let fx = fixture();
+    let (rpc, sweeper) = nonce_used_by_another(&fx, 2, 1321).await;
+    rpc.fail_timestamps(true);
+    rpc.set_block(1000 + 127);
+    sweeper.process_deposits_once().await.unwrap();
+    assert_eq!(log.count(STUCK), 0, "under twice the 64 blocks");
+    rpc.set_block(1000 + 130);
+    sweeper.process_deposits_once().await.unwrap();
+    assert_eq!(log.count(STUCK), 1);
+    assert!(!in_review(&fx));
+    sweeper.process_deposits_once().await.unwrap();
+    assert_eq!(log.count(STUCK), 1, "raised at most hourly");
+    rpc.set_block(1000 + 639);
+    sweeper.process_deposits_once().await.unwrap();
+    assert!(!in_review(&fx), "under ten times the blocks");
+    rpc.set_block(1000 + 640);
+    sweeper.process_deposits_once().await.unwrap();
+    assert!(
+        in_review(&fx),
+        "ten times the blocks: closed on blocks alone"
+    );
+}
+
+#[tokio::test]
+async fn req_sw_13_unreadable_timestamps_bound_the_watch_too() {
+    let (log, _guard) = capture_logs();
+    let fx = fixture();
+    fx.token_deposit("0xaaa", 1, "100", Some(SENDER_A));
+    let (rpc, sweeper) = watched_sweep(&fx, &[sweep_tx(1323)], 100).await;
+    rpc.fail_timestamps(true);
+    rpc.set_block(1070 + 9999);
+    sweeper.process_deposits_once().await.unwrap();
+    assert_eq!(log.count(STUCK), 0);
+    rpc.set_block(1070 + 10_000);
+    sweeper.process_deposits_once().await.unwrap();
+    assert_eq!(log.count(STUCK), 1);
+    assert!(watch_is_open(&fx));
+    rpc.set_block(1070 + 49_999);
+    sweeper.process_deposits_once().await.unwrap();
+    assert!(watch_is_open(&fx));
+    rpc.set_block(1070 + 50_000);
+    sweeper.process_deposits_once().await.unwrap();
+    assert!(!watch_is_open(&fx), "ten times the blocks: final");
+}
+
+#[tokio::test]
+async fn req_sw_13_the_head_timestamp_comes_from_the_latest_block() {
+    let fx = fixture();
+    let (rpc, sweeper) = nonce_used_by_another(&fx, 2, 1325).await;
+    // A load-balanced node that cannot yet give the head by its number.
+    rpc.null_numbered_from(1001);
+    rpc.set_block(1000 + 70);
+    sweeper.process_deposits_once().await.unwrap();
+    assert!(in_review(&fx));
+}
+
+#[tokio::test]
+async fn req_sw_13_the_start_timestamp_is_read_once_per_intent() {
+    let fx = fixture();
+    fx.token_deposit("0xaaa", 1, "100", Some(SENDER_A));
+    let (rpc, sweeper) = watched_sweep(&fx, &[sweep_tx(1327)], 100).await;
+    rpc.set_secs_per_block(1);
+    let before = rpc.numbered_reads();
+    for extra in [5000, 5001, 5002] {
+        rpc.set_block(1070 + extra);
+        sweeper.process_deposits_once().await.unwrap();
+    }
+    assert!(watch_is_open(&fx));
+    assert_eq!(rpc.numbered_reads() - before, 1, "the start block, once");
 }

@@ -1,6 +1,6 @@
 # evmhot — System Specification
 
-**Version:** 0.2.9 · **Status:** draft for review · **Owner:** @pandres95
+**Version:** 0.2.10 · **Status:** draft for review · **Owner:** @pandres95
 
 ## 0. How to read this document
 
@@ -16,6 +16,7 @@ yet are marked **(not built)**, and `PLAN.md` §4 names the feature that builds 
 | Version | Date | Change |
 |---|---|---|
 | 0.1.0 | 2026-11-09 | The service as it ran: registration, detection, sweeps, faucet, webhooks, store, API |
+| 0.2.10 | 2026-12-01 | Amendment 0009: the review window (64 blocks) and the watch after review (5,000 blocks) also need 128 s and 10,000 s of block time, so a chain with fast blocks does not shorten them (Base about 0.2 s and Polygon about 1.5 s per block, measured 1 Dec: on Polygon the windows grow to about 85 and about 6,667 blocks); a timestamp that cannot be read keeps the window open, raises `sweep_stuck` at twice the blocks, and closes it on blocks alone at ten times |
 | 0.2.9 | 2026-11-30 | Amendment 0008, revision R1: a part stops being relayed after 5 mined reverts until it is re-attested or relayed by someone else; a relay intent sent to review pauses that relayer and raises `sweep_review`; a relayer refuses to start when the deposit and faucet mnemonics derive the same address |
 | 0.2.8 | 2026-11-26 | Amendment 0008 **(not built)**: the `cctp_burn` target kind (Base USDC burned over CCTP V2 and minted to the Polygon reserve), the sender check before a burn, the relayer key, `deposit_swept` 1.1.0 |
 | 0.2.7 | 2026-11-26 | Repair: restores §6.2, §6.3, `REQ-DT-9` and the withdrawn `REQ-DT-10`, which the 0.2.5 edit dropped; 0006's retry rule becomes `REQ-DT-11`; adds `REQ-FC-3` |
@@ -253,12 +254,13 @@ One process. For each configured network it runs a **monitor** and a **sweeper**
   pass the address's open intent is resolved first. A signed intent is never dropped and keeps its nonce: a receipt for
   any of its hashes settles or fails it; with no receipt and the nonce unused, the newest bytes are broadcast again, and
   an underpriced transaction that waited 10 passes is re-signed at the same nonce with both fee fields raised by at
-  least 10% (or to the estimate); once the nonce has been used for 64 blocks with no receipt of ours, the deposits go to review and the
-  intent stays watched: for 5,000 blocks from that verdict every pass reads its receipts, each intent on its own, a late receipt records the sweep and releases
+  least 10% (or to the estimate); once the nonce has been used for 64 blocks and 128 seconds (by block timestamps) with no receipt of ours, the deposits go to review and the
+  intent stays watched: for 5,000 blocks and 10,000 seconds (by block timestamps) from that verdict every pass reads its receipts, each intent on its own, a late receipt records the sweep and releases
   the deposits in one transaction, together with that address and token's `balance_shortfall` deposits
-  (`review_self_resolved`, only when the receipt matches), and an operator retry is refused meanwhile. A sweep unmined with its nonce
+  (`review_self_resolved`, only when the receipt matches), and an operator retry is refused meanwhile. A window counted in blocks ends only when its blocks have passed AND its seconds have, the seconds taken from the
+  timestamps of the window's first block and the latest block (amendment 0009). On Base (about 0.2 s a block) that is about 640 and about 50,000 blocks, and on Polygon (about 1.5 s) about 85 and about 6,667. If a timestamp cannot be read, the window stays open that pass; once twice its blocks have passed it raises `sweep_stuck` (hourly), and once ten times its blocks have passed it ends on blocks alone. A sweep unmined with its nonce
   free raises `sweep_stuck` once after 30 minutes.
-  Only an intent never signed is dropped. **(built for relays, F-005 T-005-09, except the 5,000-block watch after review; amendment 0008)** The same rules hold for the relayer's relay intents (`REQ-SW-18`).
+  Only an intent never signed is dropped. **(built for relays, F-005 T-005-09, except the watch after review; amendments 0008 and 0009)** The same rules hold for the relayer's relay intents (`REQ-SW-18`).
 - `REQ-SW-14` A deposit enters `needs_review`, and is not swept until an operator releases it, when its sweep's
   receipt holds no matching `Transfer` or a different amount, or its nonce was used by another transaction
   (`sweep_review`); when, for a `REQ-SW-12` or `REQ-SW-15` target, the address holds less than the live deposits owe
