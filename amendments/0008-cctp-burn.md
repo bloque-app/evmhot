@@ -26,7 +26,9 @@ relayer that keeps failing stops spending and says so:
   one reverted transaction an hour, for ever.
 - **A pause on review.** A relay intent sent to review, because a transaction evmhot did not record used its nonce,
   raises `sweep_review`, then hourly, and pauses that network's relayer until restart. Another process may be using
-  the relayer key (A5), and signing on would only conflict with it.
+  the relayer key (A5), and signing on would only conflict with it. The intent is watched after review as a sweep's
+  is (`REQ-SW-13`); a late receipt of its own, success or revert, shows the nonce was ours and lifts the pause.
+  With none by the end of the watch the review is final and the pause stays until restart.
 - **A startup guard.** When any relayer is configured, evmhot refuses to start if the deposit mnemonic derives the
   relayer's address at index 1, so a relayer is never also a deposit address. Configurations without a `cctp_burn`
   target are not checked.

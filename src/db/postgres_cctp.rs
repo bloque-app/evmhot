@@ -498,6 +498,33 @@ impl PostgresBackend {
         Ok(n == 1)
     }
 
+    /// A relay intent sent to review: it is watched (`review_gone`) from `block`.
+    pub fn mark_cctp_relay_review_gone(&self, id: i64, block: u64) -> Result<bool> {
+        let mut guard = self.conn()?;
+        let n = guard.client().execute(
+            "UPDATE cctp_relay_intents SET state = 'review_gone', gone_block = $2
+             WHERE id = $1 AND state = 'pending'",
+            &[&id, &(block as i64)],
+        )?;
+        Ok(n == 1)
+    }
+
+    pub fn cctp_relay_intents_in_state(
+        &self,
+        chain: &str,
+        state: &str,
+    ) -> Result<Vec<RelayIntent>> {
+        let mut guard = self.conn()?;
+        let rows = guard.client().query(
+            &format!(
+                "SELECT {RELAY_COLUMNS} FROM cctp_relay_intents
+                 WHERE chain = $1 AND state = $2 ORDER BY id"
+            ),
+            &[&chain, &state],
+        )?;
+        rows.iter().map(relay_from_row).collect()
+    }
+
     pub fn open_cctp_relay_intent(&self, chain: &str) -> Result<Option<RelayIntent>> {
         let mut guard = self.conn()?;
         let row = guard.client().query_opt(

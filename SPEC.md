@@ -1,6 +1,6 @@
 # evmhot — System Specification
 
-**Version:** 0.2.10 · **Status:** draft for review · **Owner:** @pandres95
+**Version:** 0.2.11 · **Status:** draft for review · **Owner:** @pandres95
 
 ## 0. How to read this document
 
@@ -16,6 +16,7 @@ yet are marked **(not built)**, and `PLAN.md` §4 names the feature that builds 
 | Version | Date | Change |
 |---|---|---|
 | 0.1.0 | 2026-11-09 | The service as it ran: registration, detection, sweeps, faucet, webhooks, store, API |
+| 0.2.11 | 2026-12-02 | Amendment 0008 R1 and `REQ-SW-13`, `REQ-SW-18`: a relay intent sent to review is watched like a sweep's; a late receipt of its own closes it and lifts the pause its review set |
 | 0.2.10 | 2026-12-01 | Amendment 0009: the review window (64 blocks) and the watch after review (5,000 blocks) also need 128 s and 10,000 s of block time, so a chain with fast blocks does not shorten them (Base about 0.2 s and Polygon about 1.5 s per block, measured 1 Dec: on Polygon the windows grow to about 85 and about 6,667 blocks); a timestamp that cannot be read keeps the window open, raises `sweep_stuck` at twice the blocks, and closes it on blocks alone at ten times |
 | 0.2.9 | 2026-11-30 | Amendment 0008, revision R1: a part stops being relayed after 5 mined reverts until it is re-attested or relayed by someone else; a relay intent sent to review pauses that relayer and raises `sweep_review`; a relayer refuses to start when the deposit and faucet mnemonics derive the same address |
 | 0.2.8 | 2026-11-26 | Amendment 0008 **(not built)**: the `cctp_burn` target kind (Base USDC burned over CCTP V2 and minted to the Polygon reserve), the sender check before a burn, the relayer key, `deposit_swept` 1.1.0 |
@@ -260,7 +261,7 @@ One process. For each configured network it runs a **monitor** and a **sweeper**
   (`review_self_resolved`, only when the receipt matches), and an operator retry is refused meanwhile. A window counted in blocks ends only when its blocks have passed AND its seconds have, the seconds taken from the
   timestamps of the window's first block and the latest block (amendment 0009). On Base (about 0.2 s a block) that is about 640 and about 50,000 blocks, and on Polygon (about 1.5 s) about 85 and about 6,667. If a timestamp cannot be read, the window stays open that pass; once twice its blocks have passed it raises `sweep_stuck` (hourly), and once ten times its blocks have passed it ends on blocks alone. A sweep unmined with its nonce
   free raises `sweep_stuck` once after 30 minutes.
-  Only an intent never signed is dropped. **(built for relays, F-005 T-005-09, except the watch after review; amendments 0008 and 0009)** The same rules hold for the relayer's relay intents (`REQ-SW-18`).
+  Only an intent never signed is dropped. **(built for relays, F-005 T-005-09; amendments 0008 and 0009)** The same rules hold for the relayer's relay intents (`REQ-SW-18`), the watch after review included: a late receipt of the intent's own closes it `succeeded` or `failed` (the mint lookup records any mint) and lifts the pause its review set.
 - `REQ-SW-14` A deposit enters `needs_review`, and is not swept until an operator releases it, when its sweep's
   receipt holds no matching `Transfer` or a different amount, or its nonce was used by another transaction
   (`sweep_review`); when, for a `REQ-SW-12` or `REQ-SW-15` target, the address holds less than the live deposits owe
@@ -322,7 +323,8 @@ One process. For each configured network it runs a **monitor** and a **sweeper**
     reverts carrying the part's current attestation, evmhot relays that part no more until it is re-attested or
     someone else relays it (amendment 0008 R1); the count is kept in the store, so a restart does not reset it.
   - **A relay intent sent to review** (its nonce used by a transaction evmhot did not record) raises `sweep_review`,
-    then hourly, and pauses that network's relayer until restart (amendment 0008 R1).
+    then hourly, and pauses that network's relayer until restart (amendment 0008 R1), unless a late receipt of that
+    intent's own turns up in its watch (`REQ-SW-13`): it shows the nonce was ours, and lifts the pause.
   - **Before any relay rebroadcast or re-sign**, evmhot reads `usedNonces` and the message's `expirationBlock`. If the
     nonce is used, the part settles from that mint and the open relay is left to be mined and revert. If the message
     has expired or expires within 100 blocks, evmhot re-attests it (`POST /v2/reattest/{nonce}`) and re-signs at the

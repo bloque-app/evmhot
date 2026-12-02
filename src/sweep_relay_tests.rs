@@ -1160,7 +1160,7 @@ async fn inv_9_a_relayer_nonce_used_by_another_pauses_the_relayer() {
     assert!(w.open_relay().is_some(), "receipts may lag: not yet");
     w.dst.lock().unwrap().advance(64);
     w.pass(&r.dest).await;
-    assert_eq!(w.relays_of(parts[0].id)[0].state, "review");
+    assert_eq!(w.relays_of(parts[0].id)[0].state, "review_gone");
     assert!(r.dest.relay_is_paused());
     assert_eq!(count(&log, "kind=sweep_review"), 1);
     let line = log
@@ -1272,7 +1272,7 @@ async fn req_sw_13_a_fast_destination_is_reviewed_after_128_seconds_not_64_block
     );
     w.dst.lock().unwrap().advance(64);
     w.pass(&r.dest).await;
-    assert_eq!(w.relays_of(parts[0].id)[0].state, "review");
+    assert_eq!(w.relays_of(parts[0].id)[0].state, "review_gone");
 }
 
 #[tokio::test]
@@ -1288,5 +1288,211 @@ async fn req_sw_13_a_relay_window_stays_open_while_timestamps_cannot_be_read() {
     assert_eq!(w.relays_of(parts[0].id)[0].state, "pending");
     r.ep.lock().unwrap().fail.remove(TIMESTAMPS);
     w.pass(&r.dest).await;
-    assert_eq!(w.relays_of(parts[0].id)[0].state, "review");
+    assert_eq!(w.relays_of(parts[0].id)[0].state, "review_gone");
+}
+
+// ------------- REQ-SW-13: the watch of a relay intent after review (amendment 0009)
+
+/// A relay whose transaction was mined at the relayer's nonce on a chain
+/// whose receipt index lags (the relayer's endpoint answers no receipt), so
+/// after 64 blocks and 128 s it is sent to review: `review_gone`, watched.
+async fn relay_reviewed(w: &World, reverting: bool) -> (Relaying, Attesting, String, CctpPart) {
+    let a = w.attesting();
+    let key = w.attested_parts(&a, 5 * USDC, 1).await;
+    let part = w.parts(&key)[0].clone();
+    let r = w.relaying(&a).await;
+    w.pass(&r.dest).await;
+    assert!(w.open_relay().is_some());
+    r.ep.lock().unwrap().hide_receipts = true;
+    {
+        let mut d = w.dst.lock().unwrap();
+        if reverting {
+            d.receive_reverts_nonces.insert(nonce_of(&part));
+        }
+        d.mine();
+        d.receive_reverts_nonces.clear();
+    }
+    w.bury_dst();
+    w.pass(&r.dest).await;
+    assert_eq!(w.relays_of(part.id)[0].state, "pending", "receipts may lag");
+    w.dst.lock().unwrap().advance(64);
+    w.pass(&r.dest).await;
+    let intent = &w.relays_of(part.id)[0];
+    assert_eq!(intent.state, "review_gone");
+    assert!(intent.gone_block > 0);
+    assert!(r.dest.relay_is_paused());
+    (r, a, key, part)
+}
+
+/// A late successful receipt of ours settles the intent `succeeded`, lifts the
+/// pause, and the mint lookup then records the mint (the relayer does not).
+#[tokio::test]
+async fn req_sw_13_a_late_successful_relay_receipt_in_the_watch_closes_it_succeeded() {
+    let (log, _guard) = World::capture();
+    let w = World::new().await;
+    let (r, a, key, part) = relay_reviewed(&w, false).await;
+    assert_eq!(count(&log, "kind=sweep_review"), 1);
+    let tx = tx_of(&w.relays_of(part.id)[0], 0);
+
+    // Still no receipt: still watched, still paused.
+    for _ in 0..3 {
+        w.pass(&r.dest).await;
+    }
+    assert_eq!(w.relays_of(part.id)[0].state, "review_gone");
+    assert!(r.dest.relay_is_paused());
+
+    r.ep.lock().unwrap().hide_receipts = false;
+    w.pass(&r.dest).await;
+    assert_eq!(w.relays_of(part.id)[0].state, "succeeded");
+    assert!(!r.dest.relay_is_paused(), "the nonce was ours: not paused");
+    assert!(log.text().contains("is no longer paused"));
+    assert_eq!(
+        w.parts(&key)[0].state,
+        PartState::Attested,
+        "the relayer records no mint"
+    );
+
+    w.pass(&a.sweeper).await;
+    let transfers = w.mint_transfers(tx);
+    assert_minted_by(
+        &w,
+        &w.parts(&key)[0],
+        tx,
+        transfers[0].0,
+        U256::from(5 * USDC),
+    );
+    w.pass(&r.dest).await;
+    assert_eq!(w.relays_of(part.id).len(), 1, "never relayed twice");
+}
+
+/// A late reverted receipt closes it `failed`, counted as any mined revert.
+#[tokio::test]
+async fn req_sw_13_a_late_reverted_relay_receipt_in_the_watch_closes_it_failed_and_counts() {
+    let w = World::new().await;
+    let (r, _a, _key, part) = relay_reviewed(&w, true).await;
+    assert_eq!(r.dest.relay_reverts(part.id), 0);
+    r.ep.lock().unwrap().hide_receipts = false;
+    w.pass(&r.dest).await;
+    assert_eq!(w.relays_of(part.id)[0].state, "failed");
+    assert_eq!(r.dest.relay_reverts(part.id), 1);
+    assert!(!r.dest.relay_is_paused());
+}
+
+/// With no receipt by the end of the watch (5,000 blocks and 10,000 s), the
+/// review is final and the pause stays.
+#[tokio::test]
+async fn req_sw_13_no_relay_receipt_by_the_end_of_the_watch_makes_the_review_final() {
+    let w = World::new().await;
+    let (r, _a, _key, part) = relay_reviewed(&w, false).await;
+    w.dst.lock().unwrap().advance(4_990);
+    w.pass(&r.dest).await;
+    assert_eq!(w.relays_of(part.id)[0].state, "review_gone", "not yet");
+    w.dst.lock().unwrap().advance(20);
+    w.pass(&r.dest).await;
+    assert_eq!(w.relays_of(part.id)[0].state, "review");
+    assert!(r.dest.relay_is_paused(), "a final review keeps the pause");
+    // Final: a receipt that turns up now changes nothing.
+    r.ep.lock().unwrap().hide_receipts = false;
+    w.pass(&r.dest).await;
+    assert_eq!(w.relays_of(part.id)[0].state, "review");
+}
+
+/// A fast chain: 5,000 blocks of 1 s are not 10,000 s.
+#[tokio::test]
+async fn req_sw_13_a_fast_destination_is_watched_for_10000_seconds_not_5000_blocks() {
+    let w = World::new().await;
+    w.dst.lock().unwrap().secs_per_block = 1;
+    let a = w.attesting();
+    let key = w.attested_parts(&a, 5 * USDC, 1).await;
+    let part = w.parts(&key)[0].clone();
+    let r = w.relaying(&a).await;
+    w.pass(&r.dest).await;
+    r.ep.lock().unwrap().hide_receipts = true;
+    w.dst.lock().unwrap().mine();
+    w.bury_dst();
+    w.pass(&r.dest).await;
+    w.dst.lock().unwrap().advance(128);
+    w.pass(&r.dest).await;
+    assert_eq!(w.relays_of(part.id)[0].state, "review_gone");
+    w.dst.lock().unwrap().advance(5_000);
+    w.pass(&r.dest).await;
+    assert_eq!(
+        w.relays_of(part.id)[0].state,
+        "review_gone",
+        "5,000 blocks, 5,000 s"
+    );
+    w.dst.lock().unwrap().advance(5_000);
+    w.pass(&r.dest).await;
+    assert_eq!(w.relays_of(part.id)[0].state, "review");
+}
+
+/// A timestamp that cannot be read keeps the watch open.
+#[tokio::test]
+async fn req_sw_13_a_relay_watch_stays_open_while_timestamps_cannot_be_read() {
+    let w = World::new().await;
+    let (r, _a, _key, part) = relay_reviewed(&w, false).await;
+    r.ep.lock()
+        .unwrap()
+        .fail
+        .insert(TIMESTAMPS.into(), (-32000, "header not found".into()));
+    w.dst.lock().unwrap().advance(5_100);
+    w.pass(&r.dest).await;
+    assert_eq!(w.relays_of(part.id)[0].state, "review_gone");
+    r.ep.lock().unwrap().fail.remove(TIMESTAMPS);
+    w.pass(&r.dest).await;
+    assert_eq!(w.relays_of(part.id)[0].state, "review");
+}
+
+/// A network with no relayer watches nothing, whatever the store holds.
+#[tokio::test]
+async fn req_sw_13_a_plain_network_does_not_watch_relay_intents() {
+    let w = World::new().await;
+    let (r, _a, _key, part) = relay_reviewed(&w, false).await;
+    let plain = parse_chains_toml(
+        r#"
+[[chains]]
+name = "polygon"
+chain_id = 137
+rpc_url = "https://polygon.example.invalid"
+treasury_address = "0x2222222222222222222222222222222222222222"
+faucet_address = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"
+allowed_token_addresses = ["0x3333333333333333333333333333333333333333"]
+"#,
+    )
+    .unwrap();
+    let server = serve_endpoint(w.dst.clone(), Arc::new(Mutex::new(Endpoint::default()))).await;
+    let provider = http_provider_boxed(&server.uri());
+    let mut polygon = plain.into_iter().next().unwrap();
+    polygon.block_offset_from_head = OFFSET;
+    let faucet = Arc::new(
+        Faucet::new(
+            TEST_MNEMONIC.to_string(),
+            provider.clone(),
+            &polygon.existential_deposit,
+        )
+        .unwrap(),
+    );
+    let dest = Sweeper::new(
+        polygon,
+        test_webhook_deliverer(w.db.clone()),
+        w.db.clone(),
+        Wallet::new(TEST_MNEMONIC.to_string()),
+        provider,
+        faucet,
+    );
+    r.ep.lock().unwrap().hide_receipts = false;
+    w.dst.lock().unwrap().advance(6_000);
+    for _ in 0..2 {
+        w.pass(&dest).await;
+    }
+    assert_eq!(w.relays_of(part.id)[0].state, "review_gone");
+    let reads = Relaying {
+        dest,
+        server,
+        ep: Arc::new(Mutex::new(Endpoint::default())),
+        relayer: Address::ZERO,
+    }
+    .calls("eth_getTransactionReceipt")
+    .await;
+    assert!(reads.is_empty(), "no receipt is read for a relay");
 }

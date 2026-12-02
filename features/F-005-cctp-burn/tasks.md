@@ -59,8 +59,9 @@
     `FAUCET_MNEMONIC` only when a `cctp_burn` destination exists (`REQ-KY-2`).
   - [x] The revert cap, the pause on review and the startup guard are in amendment 0008 as revision R1
     (`SPEC.md` 0.2.9, `REQ-SW-18`, `REQ-KY-5`).
-  - [ ] Left: the 5,000-block watch of a relay intent after review (`REQ-SW-13`). Backoff and failure counts are
-    in memory.
+  - [x] The watch of a relay intent after review (`REQ-SW-13`, amendment 0009): `review_gone` for 5,000 blocks and
+    10,000 s, a late receipt closes it `succeeded` or `failed` and lifts the pause. Left: backoff and failure
+    counts are in memory.
 - T-005-10 `deposit_swept` 1.1.0: the fields, the top-level `sweep_tx_hash`, the contract test and notify delivery.
   Done (`sweeper_swept.rs`): once per pass, after the mint lookup, each `burned` deposit whose every part not
   abandoned is `minted` is swept. The store's guard (`settle_minted_cctp_deposit`) checks again in that

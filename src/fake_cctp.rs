@@ -1479,6 +1479,9 @@ pub struct Endpoint {
     /// The next this many `eth_getLogs` answer an empty list, as an endpoint
     /// that has not indexed the range yet.
     pub empty_get_logs: u32,
+    /// `eth_getTransactionReceipt` answers null, as an endpoint whose receipt
+    /// index lags the nonce.
+    pub hide_receipts: bool,
 }
 
 pub type SharedEndpoint = Arc<Mutex<Endpoint>>;
@@ -1505,6 +1508,8 @@ pub async fn serve_endpoint(chain: SharedCctp, overrides: SharedEndpoint) -> Moc
                     } else if method == "eth_getLogs" && ep.empty_get_logs > 0 {
                         ep.empty_get_logs -= 1;
                         Ok(json!([]))
+                    } else if method == "eth_getTransactionReceipt" && ep.hide_receipts {
+                        Ok(Value::Null)
                     } else if method == "eth_getCode" {
                         let a = Address::from_str(params[0].as_str().unwrap_or("")).ok();
                         match a.and_then(|a| ep.code.get(&a).cloned()) {
