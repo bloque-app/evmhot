@@ -902,7 +902,13 @@ pub async fn run(config: &Config, db: &Db, opts: &RunOptions) -> Result<Vec<Chai
     for chain in &chains {
         let provider = crate::rpc_pool::connect_provider(&chain.rpc_urls)
             .await
-            .map_err(|e| anyhow!("connecting to {} at {}: {e}", chain.name, chain.rpc_url))?;
+            .map_err(|e| {
+                anyhow!(
+                    "connecting to {} at {}: {e}",
+                    chain.name,
+                    crate::config::redact_url(&chain.rpc_url, false)
+                )
+            })?;
         let mut report = scan_chain(db, chain, &provider, &regs, &opts.scan).await?;
         if opts.scan.apply {
             apply_chain(

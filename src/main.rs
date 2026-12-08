@@ -14,7 +14,11 @@ async fn main() -> anyhow::Result<()> {
     let config = Config::from_env()?;
 
     tracing::info!("Starting EVM Hot Wallet (multi-chain)");
-    tracing::info!("Database: {}", config.database_url);
+    // Never the raw URL: it carries the database password.
+    tracing::info!(
+        "Database: {}",
+        evmhot::config::redact_url(&config.database_url, true)
+    );
     tracing::info!("API Port: {}", config.port);
     tracing::info!(
         "Webhook JWT Auth: {}",
@@ -49,7 +53,7 @@ async fn main() -> anyhow::Result<()> {
             "Chain: {} (id={}) rpc={} (+{} more) treasury={}",
             chain.name,
             chain.chain_id,
-            chain.rpc_url,
+            evmhot::config::redact_url(&chain.rpc_url, false),
             chain.rpc_urls.len() - 1,
             chain.treasury_address
         );

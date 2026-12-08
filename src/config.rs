@@ -1356,9 +1356,99 @@ pub fn parse_allowed_token_addresses_env(raw: String) -> Result<HashSet<String>>
     Ok(set)
 }
 
+/// A connection URL made safe to log: the password is replaced by `***` and the fragment is dropped. With
+/// `keep_path` (a database URL) the path stays and the query keeps only `sslmode`, because the Postgres driver
+/// also takes `password`, `user` and `options` as query parameters. Without it (an RPC URL) the path and query
+/// are dropped as well, since providers put API keys there. A value that does not parse as a URL is not logged
+/// at all. Never log `database_url` or an RPC URL without it.
+pub fn redact_url(raw: &str, keep_path: bool) -> String {
+    let Ok(mut url) = url::Url::parse(raw) else {
+        return "<unparseable URL>".to_string();
+    };
+    if url.password().is_some() {
+        let _ = url.set_password(Some("***"));
+    }
+    url.set_fragment(None);
+    if keep_path {
+        let kept: Vec<(String, String)> = url
+            .query_pairs()
+            .filter(|(k, _)| k == "sslmode")
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        url.set_query(None);
+        if !kept.is_empty() {
+            url.query_pairs_mut().extend_pairs(kept);
+        }
+    } else {
+        url.set_path("");
+        url.set_query(None);
+        if !url.username().is_empty() {
+            let _ = url.set_username("***");
+        }
+    }
+    url.to_string()
+}
+
 #[cfg(test)]
 mod tests {
+
     use super::*;
+
+    #[test]
+    fn redact_url_hides_the_database_password() {
+        let raw =
+            "postgres://evmhot_owner:s3cr3t-Pa55@db.example.invalid:5432/evmhot?sslmode=require";
+        let out = redact_url(raw, true);
+        assert!(!out.contains("s3cr3t-Pa55"), "{out}");
+        assert_eq!(
+            out,
+            "postgres://evmhot_owner:***@db.example.invalid:5432/evmhot?sslmode=require"
+        );
+    }
+
+    #[test]
+    fn redact_url_drops_rpc_keys_in_path_and_query() {
+        let out = redact_url(
+            "https://polygon-mainnet.g.alchemy.com/v2/KEY123?apikey=QK",
+            false,
+        );
+        assert!(!out.contains("KEY123") && !out.contains("QK"), "{out}");
+        assert_eq!(out, "https://polygon-mainnet.g.alchemy.com/");
+        let out = redact_url("https://user:pw@rpc.example.invalid/x", false);
+        assert!(!out.contains("pw") && !out.contains("user"), "{out}");
+    }
+
+    #[test]
+    fn redact_url_never_echoes_an_unparseable_value() {
+        assert_eq!(
+            redact_url("not a url with secret", true),
+            "<unparseable URL>"
+        );
+        assert_eq!(redact_url("/var/lib/evmhot.db", true), "<unparseable URL>");
+    }
+
+    #[test]
+    fn redact_url_hides_query_and_special_character_passwords() {
+        for (raw, secret) in [
+            ("postgres://h/db?password=hunter2", "hunter2"),
+            (
+                "postgres://u:p@h/db?password=hunter2&sslmode=require",
+                "hunter2",
+            ),
+            ("postgres://h/db?user=u&options=-c%20x%3Dy", "options"),
+            ("postgresql://u:p%40ss%2Fw@h:5432/db", "p%40ss"),
+            ("postgres://u:pa:ss@h/db", "pa:ss"),
+        ] {
+            let out = redact_url(raw, true);
+            assert!(!out.contains(secret), "{raw} -> {out}");
+        }
+        assert_eq!(
+            redact_url("postgres://u:p@h/db?password=x&sslmode=require#frag", true),
+            "postgres://u:***@h/db?sslmode=require"
+        );
+        assert_eq!(redact_url("postgres://u@h/db", true), "postgres://u@h/db");
+        assert_eq!(redact_url("sqlite:wallet.db", true), "sqlite:wallet.db");
+    }
 
     const SAMPLE_TOML: &str = r#"
 [[chains]]

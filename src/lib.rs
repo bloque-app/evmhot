@@ -369,7 +369,7 @@ impl HotWalletService {
                     anyhow::anyhow!(
                         "Failed to connect to chain '{}' at {}: {e}",
                         chain_cfg.name,
-                        chain_cfg.rpc_url
+                        crate::config::redact_url(&chain_cfg.rpc_url, false)
                     )
                 })?;
 
