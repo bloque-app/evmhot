@@ -1356,8 +1356,62 @@ pub fn parse_allowed_token_addresses_env(raw: String) -> Result<HashSet<String>>
     Ok(set)
 }
 
+/// A connection URL made safe to log: the password is replaced by `***` and, unless `keep_path`, the path,
+/// query and fragment are dropped (RPC providers put API keys there). A value that does not parse as a URL is
+/// not logged at all. Never log `database_url` or an RPC URL without it.
+pub fn redact_url(raw: &str, keep_path: bool) -> String {
+    let Ok(mut url) = url::Url::parse(raw) else {
+        return "<unparseable URL>".to_string();
+    };
+    if url.password().is_some() {
+        let _ = url.set_password(Some("***"));
+    }
+    if !keep_path {
+        url.set_path("");
+        url.set_query(None);
+        url.set_fragment(None);
+        if !url.username().is_empty() {
+            let _ = url.set_username("***");
+        }
+    }
+    url.to_string()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn redact_url_hides_the_database_password() {
+        let raw =
+            "postgres://evmhot_owner:s3cr3t-Pa55@db.example.invalid:5432/evmhot?sslmode=require";
+        let out = redact_url(raw, true);
+        assert!(!out.contains("s3cr3t-Pa55"), "{out}");
+        assert_eq!(
+            out,
+            "postgres://evmhot_owner:***@db.example.invalid:5432/evmhot?sslmode=require"
+        );
+    }
+
+    #[test]
+    fn redact_url_drops_rpc_keys_in_path_and_query() {
+        let out = redact_url(
+            "https://polygon-mainnet.g.alchemy.com/v2/KEY123?apikey=QK",
+            false,
+        );
+        assert!(!out.contains("KEY123") && !out.contains("QK"), "{out}");
+        assert_eq!(out, "https://polygon-mainnet.g.alchemy.com/");
+        let out = redact_url("https://user:pw@rpc.example.invalid/x", false);
+        assert!(!out.contains("pw") && !out.contains("user"), "{out}");
+    }
+
+    #[test]
+    fn redact_url_never_echoes_an_unparseable_value() {
+        assert_eq!(
+            redact_url("not a url with secret", true),
+            "<unparseable URL>"
+        );
+        assert_eq!(redact_url("/var/lib/evmhot.db", true), "<unparseable URL>");
+    }
+
     use super::*;
 
     const SAMPLE_TOML: &str = r#"
