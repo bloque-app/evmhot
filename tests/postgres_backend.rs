@@ -1049,6 +1049,8 @@ fn f002a_token_deposit(
     from: Option<&str>,
 ) -> evmhot::db::NewErc20Deposit {
     evmhot::db::NewErc20Deposit {
+        block_number: None,
+        block_hash: None,
         chain: "base".to_string(),
         tx_hash: tx.to_string(),
         log_index,
@@ -1058,6 +1060,46 @@ fn f002a_token_deposit(
         token_symbol: "TKN".to_string(),
         from_address: from.map(str::to_string),
     }
+}
+
+/// REQ-CL-7 (amendment 0010) on a live `Db`, whichever backend: the stored
+/// block, the decimals join, the status filter and insertion-order paging.
+fn assert_held_client_list(db: &Db) {
+    db.register_account("held-1", 9001, "0xheld1", "https://client.example.invalid/d")
+        .unwrap();
+    db.store_token_metadata("base", "0xtoken1", "TKN", 6, "Token")
+        .unwrap();
+    for (tx, block) in [("0xh1", Some(77u64)), ("0xh2", None), ("0xh3", Some(78))] {
+        let mut d = f002a_token_deposit(tx, 0, Some("0xs"));
+        d.account_id = "held-1".to_string();
+        d.block_number = block;
+        d.block_hash = block.map(|b| format!("0xblock{b}"));
+        assert!(db.record_erc20_deposit_atomic(&d, None).unwrap());
+    }
+    let ids = vec!["held-1".to_string()];
+    let all = db.client_erc20_deposits(&ids, &["detected"], 0, 10).unwrap();
+    assert_eq!(
+        all.iter().map(|r| r.tx_hash.as_str()).collect::<Vec<_>>(),
+        vec!["0xh1", "0xh2", "0xh3"]
+    );
+    assert_eq!(all[0].block_number, Some(77));
+    assert_eq!(all[0].block_hash.as_deref(), Some("0xblock77"));
+    assert_eq!(all[1].block_number, None);
+    assert_eq!(all[0].token_decimals, Some(6));
+    assert_eq!(all[0].address, "0xheld1");
+    let page = db
+        .client_erc20_deposits(&ids, &["detected"], all[0].seq, 1)
+        .unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].tx_hash, "0xh2");
+    assert!(db
+        .client_erc20_deposits(&ids, &["swept"], 0, 10)
+        .unwrap()
+        .is_empty());
+    assert!(db
+        .list_registration_urls()
+        .unwrap()
+        .contains(&("held-1".to_string(), "https://client.example.invalid/d".to_string())));
 }
 
 /// REQ-WH-7, REQ-WH-9, REQ-SW-10 on a live `Db`, whichever backend.
@@ -1163,6 +1205,7 @@ fn sqlite_f002a_store_cycle() {
     let db = Db::new(tmp.path().to_str().unwrap()).unwrap();
     seed_account(&db);
     assert_f002a_store_cycle(&db);
+    assert_held_client_list(&db);
 }
 
 #[test]
@@ -1176,6 +1219,7 @@ fn postgres_f002a_store_cycle_matches_sqlite() {
     let db = connect_pg(&url, None, None);
     seed_account(&db);
     assert_f002a_store_cycle(&db);
+    assert_held_client_list(&db);
 }
 
 /// An older Postgres store (tables without the F-002a columns) gains them on
@@ -1781,6 +1825,8 @@ mod f005 {
     fn usdc_deposit(db: &Db, tx: &str, log_index: u64) -> String {
         db.record_erc20_deposit_atomic(
             &evmhot::db::NewErc20Deposit {
+                block_number: None,
+                block_hash: None,
                 chain: "base".to_string(),
                 tx_hash: tx.to_string(),
                 log_index,

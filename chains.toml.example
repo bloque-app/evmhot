@@ -110,3 +110,17 @@ block_fetch_concurrency = 10
 min_deposit_native = "0"
 [chains.min_deposits]
 "0xc2132d05d31c914a87c6611c10748aeb04b58e8f" = "10000"
+
+# Optional: held clients (amendment 0010). A client's token deposits are never swept on their own: the client
+# lists them with GET /evm/clients/<name>/deposits and commands each sweep, to a destination listed here.
+# Requests are signed with the secret held in the environment variable `secret_env` names (startup fails if it
+# is unset or empty). All addresses below are placeholders.
+#
+# [clients.example]
+# url = "https://client.example.invalid/evmhot/deposits"   # registrations whose webhook URL is this one (origin and exact path)
+# secret_env = "EVMHOT_CLIENT_EXAMPLE_SECRET"
+# hold_senders = ["0x2222222222222222222222222222222222222222"]  # a deposit from one of these goes to review, never released
+#
+# [clients.example.destinations.base]                     # a configured network's name
+# "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913" = ["0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+

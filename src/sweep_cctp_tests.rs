@@ -226,6 +226,8 @@ allowed_token_addresses = ["{dest_token}"]
             .db
             .record_erc20_deposit_atomic(
                 &NewErc20Deposit {
+                    block_number: None,
+                    block_hash: None,
                     chain: CHAIN.into(),
                     tx_hash: tx.clone(),
                     log_index: 1,

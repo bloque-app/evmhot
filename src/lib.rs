@@ -4,6 +4,7 @@ pub mod attestation_client;
 pub mod cctp;
 pub mod cctp_abi;
 pub mod cctp_routes;
+pub mod clients;
 pub mod config;
 pub mod db;
 pub(crate) mod faucet;
@@ -305,6 +306,19 @@ impl HotWalletService {
 
     /// Interactive-lane write routed through `Db::blocking` so this HTTP path
     /// never blocks a Tokio worker thread on the write queue.
+    /// `REQ-CL-7`: one page of a held client's token deposits.
+    pub async fn client_deposits(
+        &self,
+        client: &str,
+        query: clients::ListQuery,
+    ) -> anyhow::Result<clients::ClientDepositsPage> {
+        let config = self.config.clone();
+        let client = client.to_string();
+        self.db
+            .blocking(move |db| clients::list_deposits(db, &config, &client, query))
+            .await
+    }
+
     pub async fn retry_webhook(
         &self,
         request: RetryWebhookRequest,

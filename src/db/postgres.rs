@@ -353,6 +353,63 @@ impl PostgresBackend {
         }))
     }
 
+    /// Every registration as `(id, webhook_url)` (amendment 0010).
+    pub fn list_registration_urls(&self) -> Result<Vec<(String, String)>> {
+        let mut guard = self.conn()?;
+        let rows = guard
+            .client()
+            .query("SELECT id, webhook_url FROM accounts", &[])?;
+        Ok(rows.into_iter().map(|r| (r.get(0), r.get(1))).collect())
+    }
+
+    /// `REQ-CL-7`: token deposits of these registrations with one of these
+    /// statuses, after `after` in insertion order, at most `limit`.
+    pub fn client_erc20_deposits(
+        &self,
+        account_ids: &[String],
+        statuses: &[&str],
+        after: i64,
+        limit: u32,
+    ) -> Result<Vec<super::ClientDepositRow>> {
+        if account_ids.is_empty() || statuses.is_empty() {
+            return Ok(Vec::new());
+        }
+        let statuses: Vec<String> = statuses.iter().map(|s| (*s).to_string()).collect();
+        let limit = i64::from(limit);
+        let mut guard = self.conn()?;
+        let rows = guard.client().query(
+            "SELECT d.seq, d.chain, d.tx_hash, d.log_index, d.account_id, a.address, d.amount,
+                    d.token_address, d.token_symbol, m.decimals, d.status, d.review_kind,
+                    d.from_address, d.block_number, d.block_hash
+             FROM erc20_deposits d
+             JOIN accounts a ON a.id = d.account_id
+             LEFT JOIN token_metadata m ON m.chain = d.chain AND lower(m.token_address) = lower(d.token_address)
+             WHERE d.account_id = ANY($1) AND d.status = ANY($2) AND d.seq > $3
+             ORDER BY d.seq LIMIT $4",
+            &[&account_ids, &statuses, &after, &limit],
+        )?;
+        Ok(rows
+            .into_iter()
+            .map(|r| super::ClientDepositRow {
+                seq: r.get(0),
+                chain: r.get(1),
+                tx_hash: r.get(2),
+                log_index: r.get::<_, i64>(3) as u64,
+                account_id: r.get(4),
+                address: r.get(5),
+                amount: r.get(6),
+                token_address: r.get(7),
+                token_symbol: r.get(8),
+                token_decimals: r.get::<_, Option<i16>>(9).map(|d| d as u8),
+                status: r.get(10),
+                review_kind: r.get(11),
+                from_address: r.get(12),
+                block_number: r.get::<_, Option<i64>>(13).map(|n| n as u64),
+                block_hash: r.get(14),
+            })
+            .collect())
+    }
+
     pub fn list_registrations(&self) -> Result<Vec<(String, u32, String)>> {
         let mut guard = self.conn()?;
         let rows = guard.client().query(
@@ -909,8 +966,9 @@ impl PostgresBackend {
         let mut tx = guard.client().transaction()?;
         let changes = tx.execute(
             "INSERT INTO erc20_deposits
-             (chain, tx_hash, log_index, account_id, amount, token_address, token_symbol, status, from_address)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, 'detected', $8)
+             (chain, tx_hash, log_index, account_id, amount, token_address, token_symbol, status, from_address,
+              block_number, block_hash)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'detected', $8, $9, $10)
              ON CONFLICT (chain, tx_hash, log_index) DO NOTHING",
             &[
                 &deposit.chain,
@@ -921,6 +979,8 @@ impl PostgresBackend {
                 &deposit.token_address,
                 &deposit.token_symbol,
                 &deposit.from_address,
+                &deposit.block_number.map(|n| n as i64),
+                &deposit.block_hash,
             ],
         )?;
         let is_new = changes == 1;

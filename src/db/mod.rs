@@ -111,6 +111,30 @@ pub struct NewErc20Deposit {
     pub token_address: String,
     pub token_symbol: String,
     pub from_address: Option<String>,
+    /// The transfer's block (amendment 0010 A5); `None` when unknown.
+    pub block_number: Option<u64>,
+    pub block_hash: Option<String>,
+}
+
+/// A token deposit as listed to a held client (`REQ-CL-7`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientDepositRow {
+    /// Insertion order: `seq` on Postgres, `rowid` on SQLite.
+    pub seq: i64,
+    pub chain: String,
+    pub tx_hash: String,
+    pub log_index: u64,
+    pub account_id: String,
+    pub address: String,
+    pub amount: String,
+    pub token_address: String,
+    pub token_symbol: String,
+    pub token_decimals: Option<u8>,
+    pub status: String,
+    pub review_kind: Option<String>,
+    pub from_address: Option<String>,
+    pub block_number: Option<u64>,
+    pub block_hash: Option<String>,
 }
 
 /// One outbox row (`webhook_deliveries`), written in the same transaction as
@@ -351,6 +375,28 @@ impl Db {
         match self.inner.as_ref() {
             DbInner::Sqlite(s) => s.get_account_by_id(id),
             DbInner::Postgres(p) => p.get_account_by_id(id),
+        }
+    }
+
+    /// Every registration as `(id, webhook_url)` (amendment 0010).
+    pub fn list_registration_urls(&self) -> Result<Vec<(String, String)>> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.list_registration_urls(),
+            DbInner::Postgres(p) => p.list_registration_urls(),
+        }
+    }
+
+    /// `REQ-CL-7`: a held client's token deposits, in insertion order.
+    pub fn client_erc20_deposits(
+        &self,
+        account_ids: &[String],
+        statuses: &[&str],
+        after: i64,
+        limit: u32,
+    ) -> Result<Vec<ClientDepositRow>> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.client_erc20_deposits(account_ids, statuses, after, limit),
+            DbInner::Postgres(p) => p.client_erc20_deposits(account_ids, statuses, after, limit),
         }
     }
 
