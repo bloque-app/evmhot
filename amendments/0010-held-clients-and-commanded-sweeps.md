@@ -1,7 +1,7 @@
 # Amendment 0010 — held clients and commanded sweeps
 
-**Status:** A1 to A5 and A7 applied to `SPEC.md` 0.2.12 and built by F-006 (first pull request). A6 is applied as
-**(not built)** and is built by F-006's second pull request. A8 is a proposal, not ruled, and is not built.
+**Status:** A1 to A5 and A7 applied to `SPEC.md` 0.2.12 and built by F-006 (first pull request). A6 applied to
+`SPEC.md` 0.2.13 and built by F-006's second pull request. A8 is a proposal, not ruled, and is not built.
 **Target:** `SPEC.md` 0.2.11
 **Date:** 2026-12-10
 **Rulings applied:** R20, R21 (`notes/RULINGS.md`).
@@ -141,7 +141,7 @@ Each deposit:
 `held` is a held deposit with no release; `releasing` has a release and is not yet swept; `swept` is swept; `review`
 is in `needs_review` or `failed`.
 
-## A6 — commanded sweeps **(not built)**
+## A6 — commanded sweeps
 
 `POST /evm/sweep`, signed (A4), body `{operation_id, registration_id, deposit_id, to, amount}`.
 

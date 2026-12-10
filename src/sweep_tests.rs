@@ -4530,10 +4530,146 @@ async fn req_cl_7_detection_stores_the_transfers_block() {
     monitor_for(&fx, &server).catch_up_once().await.unwrap();
     let rows = fx
         .db
-        .client_erc20_deposits(&["user_1".to_string()], &["detected"], 0, 10)
+        .client_erc20_deposits(&["user_1".to_string()], &["detected"], None, 0, 10)
         .unwrap();
     assert_eq!(rows.len(), 1);
     assert!(rows[0].block_number.is_some(), "{rows:?}");
     assert!(rows[0].block_hash.is_some(), "{rows:?}");
     assert_eq!(rows[0].token_decimals, Some(6));
+}
+
+// ------------------------------------------------------- REQ-CL-9 (0010 A6)
+
+fn release_of(key: &str, to: &str, amount: &str) -> crate::db::Release {
+    crate::db::Release {
+        client: "example".into(),
+        operation_id: format!("op-{key}"),
+        chain: TEST_CHAIN.into(),
+        deposit_key: key.into(),
+        registration_id: "user_1".into(),
+        to_address: to.to_lowercase(),
+        amount: amount.into(),
+        requested_at: 1,
+    }
+}
+
+#[tokio::test]
+async fn req_cl_9_a_released_deposit_is_swept_alone_to_its_destination_never_notified() {
+    let fx = fixture();
+    fx.token_deposit("0xaaa", 1, "900", Some(SENDER_A));
+    fx.token_deposit("0xbbb", 2, "100", Some(SENDER_B));
+    // The release goes to the token's own target, which has a notify URL:
+    // a release is still never notified there.
+    assert_eq!(
+        fx.db
+            .insert_release(&release_of("0xaaa:1", TARGET_A, "900"))
+            .unwrap(),
+        crate::db::ReleaseInsert::Inserted
+    );
+    let t1 = sweep_tx(91);
+    let rpc = Rpc::start(
+        1000,
+        vec![t1.clone()],
+        vec![(
+            t1.clone(),
+            ok_receipt(&t1, 50, 1, TOKEN, &fx.addr, TARGET_A, 900),
+        )],
+    )
+    .await;
+    let sweeper = fx.sweeper(&rpc, |chain| {
+        held_client(&[])(chain);
+        let t = chain.token_targets.get_mut(&TOKEN.to_lowercase()).unwrap();
+        t.notify_url = Some("http://127.0.0.1:9/swap".into());
+        t.notify_token_env = Some("EVMHOT_TEST_NOTIFY_TOKEN".into());
+    });
+    for _ in 0..3 {
+        sweeper.process_deposits_n(2).await.unwrap();
+    }
+    assert_eq!(rpc.sent(), 1, "the released deposit only");
+    let payload = fx
+        .swept_webhook("0xaaa:1")
+        .expect("deposit_swept to the registration");
+    assert_eq!(payload["sweeps"][0]["sweep_amount"], "900");
+    assert!(fx
+        .db
+        .get_webhook_delivery(&format!("{TEST_CHAIN}:0xaaa:1"), "deposit_swept:notify")
+        .unwrap()
+        .is_none());
+    // The other deposit stays held.
+    assert_eq!(fx.detected(), 1);
+    assert!(fx.swept_webhook("0xbbb:2").is_none());
+}
+
+#[tokio::test]
+async fn req_cl_9_a_release_outlives_its_clients_removal_from_the_configuration() {
+    let fx = fixture();
+    fx.token_deposit("0xaaa", 1, "900", Some(SENDER_A));
+    let dest = "0xdddddddddddddddddddddddddddddddddddddddd";
+    fx.db
+        .insert_release(&release_of("0xaaa:1", dest, "900"))
+        .unwrap();
+    let t1 = sweep_tx(92);
+    let rpc = Rpc::start(
+        900,
+        vec![t1.clone()],
+        vec![(
+            t1.clone(),
+            ok_receipt(&t1, 50, 1, TOKEN, &fx.addr, dest, 900),
+        )],
+    )
+    .await;
+    // No client now: the token's target says TARGET_A, the release says dest.
+    let sweeper = fx.sweeper(&rpc, target_for(TOKEN, |_| {}));
+    sweeper.process_deposits_n(2).await.unwrap();
+    assert_eq!(rpc.sent(), 1);
+    let payload = fx.swept_webhook("0xaaa:1").expect("swept");
+    assert_eq!(
+        payload["sweeps"][0]["sweep_target"]
+            .as_str()
+            .map(str::to_lowercase),
+        Some(dest.to_string())
+    );
+}
+
+#[test]
+fn req_cl_8_the_store_refuses_a_second_release_and_a_deposit_not_held() {
+    let fx = fixture();
+    fx.token_deposit("0xaaa", 1, "900", Some(SENDER_A));
+    fx.token_deposit("0xbbb", 2, "100", Some(SENDER_A));
+    let first = release_of("0xaaa:1", TARGET_A, "900");
+    assert_eq!(
+        fx.db.insert_release(&first).unwrap(),
+        crate::db::ReleaseInsert::Inserted
+    );
+    // The same operation again.
+    assert_eq!(
+        fx.db.insert_release(&first).unwrap(),
+        crate::db::ReleaseInsert::OperationExists(first.clone())
+    );
+    // Another operation for the same deposit.
+    let mut second = first.clone();
+    second.operation_id = "op-other".into();
+    assert_eq!(
+        fx.db.insert_release(&second).unwrap(),
+        crate::db::ReleaseInsert::DepositReleased
+    );
+    // A deposit in review.
+    fx.db
+        .mark_erc20_deposits_needs_review_for_keys(
+            TEST_CHAIN,
+            &["0xbbb:2".to_string()],
+            "sweep_review",
+        )
+        .unwrap();
+    assert_eq!(
+        fx.db
+            .insert_release(&release_of("0xbbb:2", TARGET_A, "100"))
+            .unwrap(),
+        crate::db::ReleaseInsert::NotHeld
+    );
+    assert_eq!(
+        fx.db.get_release(TEST_CHAIN, "0xaaa:1").unwrap(),
+        Some(first)
+    );
+    assert_eq!(fx.db.get_release(TEST_CHAIN, "0xbbb:2").unwrap(), None);
 }

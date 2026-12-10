@@ -16,6 +16,7 @@ use evmhot::{
     clients::{self, ClientDepositsPage, SignedHeaders},
     config::Config,
     db::WriteQueueError,
+    releases::{self, ReleaseAnswer, ReleaseRefusal},
     HotWalletService, RegisterRequest, RegisterResponse, RetrySweepRequest, RetrySweepResponse,
     RetryWebhookRequest, RetryWebhookResponse, VerifyTransferRequest, VerifyTransferResponse,
 };
@@ -95,6 +96,7 @@ fn router(service: Arc<HotWalletService>, default_chain: String) -> Router {
             get(get_chain_block_number).post(set_chain_block_number),
         )
         .route("/evm/clients/:client/deposits", get(client_deposits))
+        .route("/evm/sweep", post(client_sweep))
         .route("/admin/retry_sweeps", post(retry_sweeps))
         .route("/admin/retry_webhooks", post(retry_webhooks))
         // Unknown paths and wrong methods answer like every other error (SPEC section 9.1).
@@ -273,6 +275,37 @@ fn authorize_client(
     )
     .map(str::to_string)
     .ok_or_else(|| ApiError::Unauthorized("Unauthorized".to_string()))
+}
+
+/// `POST /evm/sweep` (`REQ-CL-8`): `202` for a new release, `200` for the
+/// same request again.
+async fn client_sweep(
+    State(state): State<AppState>,
+    OriginalUri(uri): OriginalUri,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, Json<ReleaseAnswer>), ApiError> {
+    let client = authorize_client(&state, &headers, None, &method, &uri, &body)?;
+    let refused = |r: ReleaseRefusal| match r {
+        ReleaseRefusal::Malformed(m) => ApiError::Client(StatusCode::BAD_REQUEST, m),
+        ReleaseRefusal::NotFound => ApiError::NotFound("Not found".to_string()),
+        ReleaseRefusal::Conflict(m) => ApiError::Client(StatusCode::CONFLICT, m),
+        ReleaseRefusal::Unprocessable(m) => ApiError::Client(StatusCode::UNPROCESSABLE_ENTITY, m),
+    };
+    let request = releases::parse_release(&body).map_err(refused)?;
+    let answer = state
+        .service
+        .client_release(&client, request)
+        .await
+        .map_err(|e| map_write_error(e, "Failed to record the release"))?
+        .map_err(refused)?;
+    let status = if answer.created {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(answer)))
 }
 
 /// `GET /evm/clients/{client}/deposits` (`REQ-CL-7`).
@@ -998,12 +1031,14 @@ allowed_token_addresses = ["0x1111111111111111111111111111111111111111"]
     const CLIENT_URL: &str = "https://client.example.invalid/evmhot/deposits";
     const CLIENT_SECRET: &[u8] = b"api-test-secret-not-for-use";
     const CLIENT_TOKEN: &str = "0x1111111111111111111111111111111111111111";
+    const CLIENT_DEST: &str = "0x2222222222222222222222222222222222222222";
 
     async fn client_harness() -> (Router, Arc<HotWalletService>, NamedTempFile, MockServer) {
         let rpc = MockServer::start().await;
         let db = NamedTempFile::new().unwrap();
         let toml = format!(
-            "{}\n[clients.example]\nurl = \"{CLIENT_URL}\"\nsecret_env = \"UNUSED_IN_TESTS\"\n",
+            "{}\n[clients.example]\nurl = \"{CLIENT_URL}\"\nsecret_env = \"UNUSED_IN_TESTS\"\n\
+             [clients.example.destinations.polygon]\n\"{CLIENT_TOKEN}\" = [\"{CLIENT_DEST}\"]\n",
             chains_toml(&rpc.uri())
         );
         let mut client_secrets = std::collections::HashMap::new();
@@ -1225,5 +1260,223 @@ allowed_token_addresses = ["0x1111111111111111111111111111111111111111"]
         // The admin bearer token is not a client's signature.
         let (status, _) = call(&app, Method::GET, path, None, Some("dev-admin-token")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    // ------------------------------------------------------ REQ-CL-8 (0010 A6)
+
+    async fn signed_post(
+        app: &Router,
+        client: &str,
+        body: &str,
+        secret: &[u8],
+    ) -> (StatusCode, Value) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .to_string();
+        let sig = clients::sign(secret, "POST", "/evm/sweep", &ts, body.as_bytes());
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/evm/sweep")
+            .header("content-type", "application/json")
+            .header("x-evmhot-client", client)
+            .header("x-evmhot-timestamp", ts)
+            .header("x-evmhot-signature", sig)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, json_body(std::str::from_utf8(&bytes).unwrap()))
+    }
+
+    fn sweep_body(op: &str, reg: &str, deposit: &str, to: &str, amount: &str) -> String {
+        json!({"operation_id": op, "registration_id": reg, "deposit_id": deposit, "to": to, "amount": amount})
+            .to_string()
+    }
+
+    async fn released_harness() -> (Router, Arc<HotWalletService>, NamedTempFile, MockServer) {
+        let (app, service, db, rpc) = client_harness().await;
+        for (id, url) in [
+            ("r1", CLIENT_URL),
+            ("r2", "https://someone.example.invalid/hook"),
+        ] {
+            let (status, _) = call(
+                &app,
+                Method::POST,
+                "/evm/register",
+                Some(json!({"id": id, "webhook_url": url})),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        for d in [
+            deposit("0xa1", 3, "r1", Some(900)),
+            deposit("0xb2", 1, "r2", Some(901)),
+            deposit("0xc3", 0, "r1", None),
+            deposit("0xd4", 5, "r1", None),
+        ] {
+            assert!(service.db().record_erc20_deposit_atomic(&d, None).unwrap());
+        }
+        (app, service, db, rpc)
+    }
+
+    #[tokio::test]
+    async fn req_cl_8_a_release_is_recorded_once_and_listed_as_releasing() {
+        let (app, _service, _db, _rpc) = released_harness().await;
+        let body = sweep_body("op-1", "r1", "polygon:0xa1:3", CLIENT_DEST, "5000000");
+        let (status, v) = signed_post(&app, "example", &body, CLIENT_SECRET).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{v}");
+        assert_eq!(v["status"], "releasing");
+        assert_eq!(v["deposit_id"], "polygon:0xa1:3");
+        assert_eq!(v["to"], CLIENT_DEST);
+        // The same request again, keys in another order and the address in
+        // another case: 200 and the same release.
+        let again =
+            json!({"amount": "5000000", "to": CLIENT_DEST.to_uppercase().replace("0X", "0x"),
+            "deposit_id": "polygon:0xa1:3", "registration_id": "r1", "operation_id": "op-1"})
+            .to_string();
+        let (status, v2) = signed_post(&app, "example", &again, CLIENT_SECRET).await;
+        assert_eq!(status, StatusCode::OK, "{v2}");
+        assert_eq!(v2["requested_at"], v["requested_at"]);
+
+        let (_, list) = signed_get(
+            &app,
+            "example",
+            "/evm/clients/example/deposits?status=releasing",
+            CLIENT_SECRET,
+        )
+        .await;
+        let list = json_body(&list);
+        assert_eq!(list["deposits"].as_array().unwrap().len(), 1);
+        assert_eq!(list["deposits"][0]["status"], "releasing");
+        assert_eq!(list["deposits"][0]["release"]["operation_id"], "op-1");
+        assert_eq!(list["deposits"][0]["release"]["to"], CLIENT_DEST);
+        assert_eq!(list["deposits"][0]["release"]["sweeps"], json!([]));
+        let (_, held) = signed_get(
+            &app,
+            "example",
+            "/evm/clients/example/deposits",
+            CLIENT_SECRET,
+        )
+        .await;
+        let ids: Vec<String> = json_body(&held)["deposits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(ids, vec!["polygon:0xc3:0", "polygon:0xd4:5"]);
+    }
+
+    #[tokio::test]
+    async fn req_cl_8_every_check_answers_its_status_in_order() {
+        let (app, service, _db, _rpc) = released_harness().await;
+        let post = |body: String| {
+            let app = app.clone();
+            async move { signed_post(&app, "example", &body, CLIENT_SECRET).await }
+        };
+        // 401
+        let (status, _) = signed_post(
+            &app,
+            "example",
+            &sweep_body("op-x", "r1", "polygon:0xa1:3", CLIENT_DEST, "5000000"),
+            b"wrong",
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // 400
+        for bad in [
+            "not json".to_string(),
+            json!({"operation_id": "op 1", "registration_id": "r1", "deposit_id": "polygon:0xa1:3", "to": CLIENT_DEST, "amount": "5000000"}).to_string(),
+            json!({"operation_id": "op-1", "registration_id": "r1", "deposit_id": "polygon:0xa1:3", "to": CLIENT_DEST, "amount": 5000000}).to_string(),
+            sweep_body("op-1", "r1", "polygon:0xa1:3", "0x2222", "5000000"),
+            sweep_body("op-1", "r1", "polygon:0xa1:3", CLIENT_DEST, "5e6"),
+            sweep_body("op-1", "r1", "0xa1", CLIENT_DEST, "5000000"),
+        ] {
+            let (status, v) = post(bad.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {v}");
+        }
+        // 404: unknown deposit, another registration's, not the client's.
+        for (reg, dep) in [
+            ("r1", "polygon:0xff:0"),
+            ("r2", "polygon:0xa1:3"),
+            ("r2", "polygon:0xb2:1"),
+            ("r1", "base:0xa1:3"),
+        ] {
+            let (status, v) = post(sweep_body("op-404", reg, dep, CLIENT_DEST, "5000000")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{reg} {dep}: {v}");
+        }
+        // 422, in order: amount, then destination (a lookalike is refused).
+        let (status, v) = post(sweep_body(
+            "op-a",
+            "r1",
+            "polygon:0xa1:3",
+            CLIENT_DEST,
+            "4999999",
+        ))
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("amount"));
+        let lookalike = "0x2222000000000000000000000000000000002222";
+        let (status, v) = post(sweep_body(
+            "op-b",
+            "r1",
+            "polygon:0xa1:3",
+            lookalike,
+            "5000000",
+        ))
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("destinations"));
+        // A deposit in review is not held.
+        service
+            .db()
+            .mark_erc20_deposits_needs_review_for_keys(
+                "polygon",
+                &["0xd4:5".to_string()],
+                "held_sender",
+            )
+            .unwrap();
+        let (status, _) = post(sweep_body(
+            "op-c",
+            "r1",
+            "polygon:0xd4:5",
+            CLIENT_DEST,
+            "5000000",
+        ))
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        // 202, then 409 for the operation_id with another body and for
+        // another operation_id on the same deposit.
+        let (status, _) = post(sweep_body(
+            "op-1",
+            "r1",
+            "polygon:0xa1:3",
+            CLIENT_DEST,
+            "5000000",
+        ))
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let (status, _) = post(sweep_body(
+            "op-1",
+            "r1",
+            "polygon:0xc3:0",
+            CLIENT_DEST,
+            "5000000",
+        ))
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) = post(sweep_body(
+            "op-2",
+            "r1",
+            "polygon:0xa1:3",
+            CLIENT_DEST,
+            "5000000",
+        ))
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
     }
 }

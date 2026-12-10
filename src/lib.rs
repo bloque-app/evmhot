@@ -12,6 +12,7 @@ pub mod gapscan;
 mod monitor;
 pub mod redb_import;
 pub mod redb_store;
+pub mod releases;
 pub mod rpc_pool;
 pub mod sqlite_import;
 mod sweeper;
@@ -306,6 +307,23 @@ impl HotWalletService {
 
     /// Interactive-lane write routed through `Db::blocking` so this HTTP path
     /// never blocks a Tokio worker thread on the write queue.
+    /// `REQ-CL-8`: records a held client's release of one deposit.
+    pub async fn client_release(
+        &self,
+        client: &str,
+        request: releases::ReleaseRequest,
+    ) -> anyhow::Result<Result<releases::ReleaseAnswer, releases::ReleaseRefusal>> {
+        let config = self.config.clone();
+        let client = client.to_string();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or_default();
+        self.db
+            .blocking(move |db| releases::release(db, &config, &client, &request, now))
+            .await
+    }
+
     /// `REQ-CL-7`: one page of a held client's token deposits.
     pub async fn client_deposits(
         &self,

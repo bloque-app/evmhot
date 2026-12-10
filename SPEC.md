@@ -1,6 +1,6 @@
 # evmhot — System Specification
 
-**Version:** 0.2.12 · **Status:** draft for review · **Owner:** @pandres95
+**Version:** 0.2.13 · **Status:** draft for review · **Owner:** @pandres95
 
 ## 0. How to read this document
 
@@ -16,6 +16,7 @@ yet are marked **(not built)**, and `PLAN.md` §4 names the feature that builds 
 | Version | Date | Change |
 |---|---|---|
 | 0.1.0 | 2026-11-09 | The service as it ran: registration, detection, sweeps, faucet, webhooks, store, API |
+| 0.2.13 | 2026-12-10 | Amendment 0010 A6 built: `POST /evm/sweep` records a release, the sweeper sends a released deposit on its own to its destination, and the list shows `releasing` and each release |
 | 0.2.12 | 2026-12-10 | Amendment 0010: held clients (`[clients.<name>]`): a client's token deposits are held until it commands a sweep, a listed sender's deposit goes to review (`held_sender`), HMAC-signed client routes, the signed list of a client's deposits; the commanded sweep (`POST /evm/sweep`) **(not built)** |
 | 0.2.11 | 2026-12-02 | Amendment 0008 R1 and `REQ-SW-13`, `REQ-SW-18`: a relay intent sent to review is watched like a sweep's; a late receipt of its own closes it and lifts the pause its review set |
 | 0.2.10 | 2026-12-01 | Amendment 0009: the review window (64 blocks) and the watch after review (5,000 blocks) also need 128 s and 10,000 s of block time, so a chain with fast blocks does not shorten them (Base about 0.2 s and Polygon about 1.5 s per block, measured 1 Dec: on Polygon the windows grow to about 85 and about 6,667 blocks); a timestamp that cannot be read keeps the window open, raises `sweep_stuck` at twice the blocks, and closes it on blocks alone at ten times |
@@ -368,10 +369,10 @@ HMAC secret (`secret_env`), optional `hold_senders`, and `destinations` per netw
   keep `REQ-SW-2`. Taking a client out of the configuration ends the hold of its deposits that have no release.
 - `REQ-CL-5` A held deposit whose stored sender equals an entry of its client's `hold_senders` MUST go to
   `needs_review` with kind `held_sender` and raise `held_sender` (`REQ-OB-4`). A client never releases it.
-- `REQ-CL-8` **(not built)** A client's signed `POST /evm/sweep` records a release of one held deposit to one of its
+- `REQ-CL-8` A client's signed `POST /evm/sweep` records a release of one held deposit to one of its
   destinations for that network and token, for the deposit's exact amount, keyed by the client's `operation_id`
   (§9.3). A release is never changed or withdrawn by a client.
-- `REQ-CL-9` **(not built)** A released deposit MUST be swept on its own to its release's destination by a token
+- `REQ-CL-9` A released deposit MUST be swept on its own to its release's destination by a token
   transfer, with intents and review as any sweep (§6.6). When the destination is a `transfer` target of the token,
   its bounds apply (`REQ-SW-7`). Its `deposit_swept` goes to the registration's webhook URL only. The release is
   stored, so a restart or a change of configuration never changes where a released deposit goes.
@@ -483,7 +484,7 @@ joined by `\n`. Amendment 0010 A4 gives the test vectors.
 | Method and path | Request | Response |
 |---|---|---|
 | `GET /evm/clients/{client}/deposits` | query `status` (`held` default, `releasing`, `swept`, `review`, `all`), `limit` (1 to 500, default 100), `cursor` | `200 {deposits, next_cursor}`, oldest first (amendment 0010 A5 lists the fields) |
-| `POST /evm/sweep` **(not built)** | `{operation_id, registration_id, deposit_id, to, amount}` | `202` the release; `200` on a retry with the same body; `400`, `404`, `409`, `422`, `503` as amendment 0010 A6 |
+| `POST /evm/sweep` | `{operation_id, registration_id, deposit_id, to, amount}` | `202` the release; `200` on a retry with the same body; `400`, `404`, `409`, `422`, `503` as amendment 0010 A6 |
 
 - `REQ-CL-6` A client route MUST answer `401` when a header is missing, the client is unknown or not the one in the
   path, the timestamp is more than 300 s from evmhot's clock, or the signature does not match, compared in constant

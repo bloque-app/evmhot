@@ -513,20 +513,47 @@ impl Sweeper {
                 self.fail_keys(std::slice::from_ref(&deposit.key)).await?;
                 continue;
             }
-            if let Some(client) = self.chain.held_client(&webhook_url) {
-                if client.holds_sender(deposit.from_address.as_deref()) {
-                    // REQ-CL-5: a listed sender's deposit is never released.
-                    self.send_to_review(
-                        std::slice::from_ref(&deposit.key),
-                        "held_sender",
-                        None,
-                        false,
-                    )
-                    .await?;
-                    continue;
-                }
+            let client = self.chain.held_client(&webhook_url);
+            if client.is_some_and(|c| c.holds_sender(deposit.from_address.as_deref())) {
+                // REQ-CL-5: a listed sender's deposit is never released.
+                self.send_to_review(
+                    std::slice::from_ref(&deposit.key),
+                    "held_sender",
+                    None,
+                    false,
+                )
+                .await?;
+                continue;
+            }
+            // REQ-CL-9: a released deposit goes to its release's destination, on
+            // its own, whatever the configuration says now.
+            let release = {
+                let (c, k) = (self.chain.name.clone(), deposit.key.clone());
+                self.db.blocking(move |db| db.get_release(&c, &k)).await?
+            };
+            if let Some(release) = release {
+                let token = deposit.token_address.to_lowercase();
+                let target = self.release_target(&token, &release.to_address);
+                info!(
+                    "[{}] ERC20 deposit {} released by client {} (operation {}) to {}",
+                    self.chain.name,
+                    deposit.key,
+                    release.client,
+                    release.operation_id,
+                    release.to_address
+                );
+                plans.push(Plan {
+                    token,
+                    release: true,
+                    route: None,
+                    target,
+                    deposits: vec![deposit],
+                });
+                continue;
+            }
+            if let Some(client) = client {
                 // REQ-CL-4: held for its client, whatever the token's target
-                // says, until the client commands a sweep (amendment 0010 A6).
+                // says, until the client commands a sweep (REQ-CL-8).
                 debug!(
                     "[{}] Holding ERC20 deposit {} for client {}",
                     self.chain.name, deposit.key, client.name
@@ -591,11 +618,12 @@ impl Sweeper {
             let token = deposit.token_address.to_lowercase();
             match plans
                 .iter_mut()
-                .find(|p| p.token == token && p.route == route)
+                .find(|p| !p.release && p.token == token && p.route == route)
             {
                 Some(plan) => plan.deposits.push(deposit),
                 None => plans.push(Plan {
                     token,
+                    release: false,
                     route,
                     target,
                     deposits: vec![deposit],
@@ -660,6 +688,21 @@ impl Sweeper {
                     .await?
                 }
                 None => {
+                    let whole_balance = !(plan.target.per_sender || plan.target.per_transfer);
+                    if !plan.release
+                        && whole_balance
+                        && plans.iter().any(|p| p.release && p.token == plan.token)
+                    {
+                        // A whole-balance sweep would take a released deposit's funds.
+                        warn!(
+                            "[{}] {} deposit(s) of {} route to a whole-balance target while a \
+                             release of the address is open: not swept",
+                            self.chain.name,
+                            plan.deposits.len(),
+                            plan.token
+                        );
+                        continue;
+                    }
                     self.plan_pair(
                         reg,
                         &address_str,
@@ -2092,6 +2135,28 @@ impl Sweeper {
         Ok(())
     }
 
+    /// `REQ-CL-9`: a release's target: a token transfer to its destination,
+    /// each deposit on its own, never notified to a notify URL, with the bounds
+    /// of the token's `transfer` target when the destination is that target.
+    fn release_target(&self, token: &str, to: &str) -> SweepTarget {
+        let to = to.to_lowercase();
+        let bounds = Some(self.chain.target_for_token(token)).filter(|t| {
+            t.kind == TargetKind::Transfer && t.address.as_deref() == Some(to.as_str())
+        });
+        SweepTarget {
+            kind: TargetKind::Transfer,
+            address: Some(to),
+            min: bounds.as_ref().and_then(|t| t.min),
+            max: bounds.as_ref().and_then(|t| t.max),
+            admits_only: false,
+            per_sender: false,
+            per_transfer: true,
+            notify_url: None,
+            notify_token_env: None,
+            cctp: None,
+        }
+    }
+
     /// Moves deposits to `needs_review` and raises the alert operators watch for.
     async fn send_to_review(
         &self,
@@ -2535,6 +2600,9 @@ pub(crate) mod cctp_leg_for_tests {
 struct Plan {
     /// Lowercased token contract.
     token: String,
+    /// `true` for a held client's released deposit (`REQ-CL-9`): a plan of its
+    /// own, never joined by another deposit.
+    release: bool,
     /// `None` when the token's target is not `cctp_burn`.
     route: Option<Route>,
     /// Where they go: the token's target, or its `others`.

@@ -135,6 +135,60 @@ pub struct ClientDepositRow {
     pub from_address: Option<String>,
     pub block_number: Option<u64>,
     pub block_hash: Option<String>,
+    /// The deposit's release, if any (amendment 0010 A6).
+    pub release: Option<Release>,
+}
+
+/// A held client's commanded sweep of one deposit (amendment 0010 A6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Release {
+    pub client: String,
+    pub operation_id: String,
+    pub chain: String,
+    /// `{tx_hash}:{log_index}`.
+    pub deposit_key: String,
+    pub registration_id: String,
+    /// Lowercased `0x` address.
+    pub to_address: String,
+    pub amount: String,
+    /// Unix seconds.
+    pub requested_at: i64,
+}
+
+impl Release {
+    /// Whether another request is the same operation: everything the client
+    /// sent, compared field by field (`REQ-CL-8`).
+    pub fn same_request(&self, other: &Release) -> bool {
+        self.client == other.client
+            && self.operation_id == other.operation_id
+            && self.chain == other.chain
+            && self.deposit_key == other.deposit_key
+            && self.registration_id == other.registration_id
+            && self.to_address == other.to_address
+            && self.amount == other.amount
+    }
+}
+
+/// What a release request is checked against (`REQ-CL-8`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DepositBrief {
+    pub account_id: String,
+    pub amount: String,
+    pub token_address: String,
+    pub status: String,
+    pub from_address: Option<String>,
+}
+
+/// What recording a release did (`REQ-CL-8`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReleaseInsert {
+    Inserted,
+    /// The client already used this `operation_id`: the stored release.
+    OperationExists(Release),
+    /// The deposit already has a release under another `operation_id`.
+    DepositReleased,
+    /// The deposit is no longer `detected`.
+    NotHeld,
 }
 
 /// One outbox row (`webhook_deliveries`), written in the same transaction as
@@ -378,6 +432,48 @@ impl Db {
         }
     }
 
+    /// `REQ-CL-8`: records a release in one transaction, refusing a reused
+    /// `operation_id`, a second release of the deposit, and a deposit that is
+    /// not `detected`.
+    pub fn insert_release(&self, release: &Release) -> Result<ReleaseInsert> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.insert_release(release),
+            DbInner::Postgres(p) => p.insert_release(release),
+        }
+    }
+
+    /// A client's release by its `operation_id` (`REQ-CL-8`).
+    pub fn get_release_by_operation(
+        &self,
+        client: &str,
+        operation_id: &str,
+    ) -> Result<Option<Release>> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.get_release_by_operation(client, operation_id),
+            DbInner::Postgres(p) => p.get_release_by_operation(client, operation_id),
+        }
+    }
+
+    /// The fields of a token deposit a release is checked against.
+    pub fn get_erc20_deposit_brief(
+        &self,
+        chain: &str,
+        local_key: &str,
+    ) -> Result<Option<DepositBrief>> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.get_erc20_deposit_brief(chain, local_key),
+            DbInner::Postgres(p) => p.get_erc20_deposit_brief(chain, local_key),
+        }
+    }
+
+    /// The release of a deposit, if any (`REQ-CL-9`).
+    pub fn get_release(&self, chain: &str, local_key: &str) -> Result<Option<Release>> {
+        match self.inner.as_ref() {
+            DbInner::Sqlite(s) => s.get_release(chain, local_key),
+            DbInner::Postgres(p) => p.get_release(chain, local_key),
+        }
+    }
+
     /// Every registration as `(id, webhook_url)` (amendment 0010).
     pub fn list_registration_urls(&self) -> Result<Vec<(String, String)>> {
         match self.inner.as_ref() {
@@ -391,12 +487,17 @@ impl Db {
         &self,
         account_ids: &[String],
         statuses: &[&str],
+        released: Option<bool>,
         after: i64,
         limit: u32,
     ) -> Result<Vec<ClientDepositRow>> {
         match self.inner.as_ref() {
-            DbInner::Sqlite(s) => s.client_erc20_deposits(account_ids, statuses, after, limit),
-            DbInner::Postgres(p) => p.client_erc20_deposits(account_ids, statuses, after, limit),
+            DbInner::Sqlite(s) => {
+                s.client_erc20_deposits(account_ids, statuses, released, after, limit)
+            }
+            DbInner::Postgres(p) => {
+                p.client_erc20_deposits(account_ids, statuses, released, after, limit)
+            }
         }
     }
 
