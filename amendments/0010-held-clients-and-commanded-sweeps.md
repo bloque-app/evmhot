@@ -77,6 +77,9 @@ Every client route (A5, A6) is signed with the client's secret. A request carrie
 | `X-Evmhot-Timestamp` | Unix time in seconds, as a decimal integer |
 | `X-Evmhot-Signature` | lowercase hex of HMAC-SHA256(secret, the string to sign) |
 
+The HMAC key is the secret's UTF-8 bytes exactly as configured. A secret that looks like hex is not decoded: a
+64-character hex secret is a 64-byte key.
+
 The string to sign is four lines joined by `\n` (no trailing newline):
 
 ```text
