@@ -166,6 +166,9 @@ is in `needs_review` or `failed`.
   that target's `min` and `max` apply (`REQ-SW-7`) and a release below its `min` is `422` at the request. Its
   `deposit_swept` goes to the registration's webhook URL only, never to a notify URL.
 - The release is stored, so a restart or a change of configuration never changes where a released deposit goes.
+- While a release is open, no sweep that takes the address's whole balance of the token, and no `cctp_burn` sweep
+  that would spend the released amount, is sent.
+- A released deposit with no recorded sender goes to review as `no_sender`, as for any `per_transfer` target.
 
 ## A7 — identifiers and surface
 

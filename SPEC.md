@@ -375,7 +375,10 @@ HMAC secret (`secret_env`), optional `hold_senders`, and `destinations` per netw
 - `REQ-CL-9` A released deposit MUST be swept on its own to its release's destination by a token
   transfer, with intents and review as any sweep (§6.6). When the destination is a `transfer` target of the token,
   its bounds apply (`REQ-SW-7`). Its `deposit_swept` goes to the registration's webhook URL only. The release is
-  stored, so a restart or a change of configuration never changes where a released deposit goes.
+  stored, so a restart or a change of configuration never changes where a released deposit goes. While a
+  release is open, no sweep that takes the address's whole balance of the token, and no `cctp_burn` sweep that would
+  spend the released amount, is sent. A released deposit with no recorded sender goes to review as `no_sender`, as
+  for any `per_transfer` target.
 
 ## 7. Finality and the detection height
 

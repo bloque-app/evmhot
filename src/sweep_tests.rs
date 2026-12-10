@@ -4631,6 +4631,48 @@ async fn req_cl_9_a_release_outlives_its_clients_removal_from_the_configuration(
     );
 }
 
+#[tokio::test]
+async fn req_cl_9_a_whole_balance_sweep_waits_while_a_release_of_the_token_is_open() {
+    let fx = fixture();
+    fx.token_deposit("0xaaa", 1, "900", Some(SENDER_A));
+    fx.token_deposit("0xbbb", 2, "100", Some(SENDER_B));
+    let dest = "0xdddddddddddddddddddddddddddddddddddddddd";
+    // The later deposit is released; the earlier one, no longer held, routes
+    // to the token's whole-balance target and comes first in the pass.
+    fx.db
+        .insert_release(&release_of("0xbbb:2", dest, "100"))
+        .unwrap();
+    let (t1, t2) = (sweep_tx(93), sweep_tx(94));
+    let rpc = Rpc::start(
+        1000,
+        vec![t1.clone(), t2.clone()],
+        vec![
+            (
+                t1.clone(),
+                ok_receipt(&t1, 50, 1, TOKEN, &fx.addr, dest, 100),
+            ),
+            (
+                t2.clone(),
+                ok_receipt(&t2, 51, 1, TOKEN, &fx.addr, TARGET_A, 900),
+            ),
+        ],
+    )
+    .await;
+    let sweeper = fx.sweeper(&rpc, target_for(TOKEN, |_| {}));
+    sweeper.process_deposits_n(1).await.unwrap();
+    assert_eq!(rpc.sent(), 1);
+    rpc.set_balance(900);
+    sweeper.process_deposits_n(2).await.unwrap();
+    let payload = fx.swept_webhook("0xbbb:2").expect("the release is swept");
+    assert_eq!(payload["sweeps"][0]["sweep_amount"], "100");
+    assert_eq!(
+        payload["sweeps"][0]["sweep_target"]
+            .as_str()
+            .map(str::to_lowercase),
+        Some(dest.to_string())
+    );
+}
+
 #[test]
 fn req_cl_8_the_store_refuses_a_second_release_and_a_deposit_not_held() {
     let fx = fixture();

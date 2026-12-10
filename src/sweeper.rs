@@ -641,7 +641,10 @@ impl Sweeper {
                     // a change of `clients`) keep their funds reserved.
                     let others: Vec<Erc20Deposit> = plans
                         .iter()
-                        .filter(|p| p.token == plan.token && p.route == Some(Route::Others))
+                        // So do released deposits of the token (REQ-CL-9).
+                        .filter(|p| {
+                            p.token == plan.token && (p.route == Some(Route::Others) || p.release)
+                        })
                         .flat_map(|p| p.deposits.clone())
                         .collect();
                     self.plan_cctp(
@@ -660,11 +663,13 @@ impl Sweeper {
                     let burning = plans
                         .iter()
                         .any(|p| p.token == plan.token && p.route == Some(Route::CctpBurn));
-                    if whole_balance && burning {
-                        // A whole-balance sweep would take the burn route's funds.
+                    let releasing = plans.iter().any(|p| p.release && p.token == plan.token);
+                    if whole_balance && (burning || releasing) {
+                        // A whole-balance sweep would take the burn route's or a
+                        // released deposit's funds.
                         warn!(
                             "[{}] {} deposit(s) of {} route to others, a whole-balance target, while \
-                             others of the address route to cctp_burn: not swept",
+                             others of the address route to cctp_burn or are released: not swept",
                             self.chain.name,
                             plan.deposits.len(),
                             plan.token

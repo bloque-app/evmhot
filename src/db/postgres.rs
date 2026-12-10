@@ -357,6 +357,16 @@ impl PostgresBackend {
         let (tx_hash, log_index) = parse_local_key(&release.deposit_key)?;
         let mut guard = self.conn()?;
         let mut tx = guard.client().transaction()?;
+        // Serializes requests that share an operation id, whatever their
+        // deposit, so the later one reads the earlier's release (409 or 200)
+        // instead of meeting the unique index.
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtext($1))",
+            &[&format!(
+                "evmhot-release:{}:{}",
+                release.client, release.operation_id
+            )],
+        )?;
         // Serializes releases of one deposit with its status change.
         let status = tx
             .query_opt(
