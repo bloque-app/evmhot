@@ -38,10 +38,7 @@ static ENV_GUARD: Mutex<()> = Mutex::new(());
 /// container port, which the cached value goes stale against. Shell out to
 /// `docker port` for a live answer instead.
 fn live_host_port(container_id: &str, internal_port: u16) -> Option<u16> {
-    let output = Command::new("docker")
-        .args(["port", container_id, &format!("{internal_port}/tcp")])
-        .output()
-        .ok()?;
+    let output = docker_output(&["port", container_id, &format!("{internal_port}/tcp")])?;
     if !output.status.success() {
         return None;
     }
@@ -56,12 +53,51 @@ fn live_host_port(container_id: &str, internal_port: u16) -> Option<u16> {
         .ok()
 }
 
+/// How long one `docker` CLI call may take before it is killed.
+const DOCKER_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Runs the `docker` CLI with a bound on its time: a daemon that is off or a
+/// host short of memory must not leave calls hanging (on 10 Dec, hundreds of
+/// unbounded `docker info` calls from these tests hung a laptop until its
+/// watchdog panicked).
+fn docker_output(args: &[&str]) -> Option<std::process::Output> {
+    let mut child = Command::new("docker")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + DOCKER_CALL_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// Whether a Docker daemon answers, probed once per test process: no socket
+/// means no probe at all, and the probe itself is bounded.
 fn docker_available() -> bool {
-    Command::new("docker")
-        .arg("info")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        let socket_present = std::env::var_os("DOCKER_HOST").is_some()
+            || std::path::Path::new("/var/run/docker.sock").exists()
+            || std::env::var_os("HOME").is_some_and(|h| {
+                std::path::Path::new(&h)
+                    .join(".docker/run/docker.sock")
+                    .exists()
+            });
+        socket_present && docker_output(&["info"]).is_some_and(|o| o.status.success())
+    })
 }
 
 /// Starts a disposable `postgres:16-alpine` container and returns its
@@ -1065,8 +1101,13 @@ fn f002a_token_deposit(
 /// REQ-CL-7 (amendment 0010) on a live `Db`, whichever backend: the stored
 /// block, the decimals join, the status filter and insertion-order paging.
 fn assert_held_client_list(db: &Db) {
-    db.register_account("held-1", 9001, "0xheld1", "https://client.example.invalid/d")
-        .unwrap();
+    db.register_account(
+        "held-1",
+        9001,
+        "0xheld1",
+        "https://client.example.invalid/d",
+    )
+    .unwrap();
     db.store_token_metadata("base", "0xtoken1", "TKN", 6, "Token")
         .unwrap();
     for (tx, block) in [("0xh1", Some(77u64)), ("0xh2", None), ("0xh3", Some(78))] {
@@ -1077,7 +1118,9 @@ fn assert_held_client_list(db: &Db) {
         assert!(db.record_erc20_deposit_atomic(&d, None).unwrap());
     }
     let ids = vec!["held-1".to_string()];
-    let all = db.client_erc20_deposits(&ids, &["detected"], 0, 10).unwrap();
+    let all = db
+        .client_erc20_deposits(&ids, &["detected"], 0, 10)
+        .unwrap();
     assert_eq!(
         all.iter().map(|r| r.tx_hash.as_str()).collect::<Vec<_>>(),
         vec!["0xh1", "0xh2", "0xh3"]
@@ -1096,10 +1139,10 @@ fn assert_held_client_list(db: &Db) {
         .client_erc20_deposits(&ids, &["swept"], 0, 10)
         .unwrap()
         .is_empty());
-    assert!(db
-        .list_registration_urls()
-        .unwrap()
-        .contains(&("held-1".to_string(), "https://client.example.invalid/d".to_string())));
+    assert!(db.list_registration_urls().unwrap().contains(&(
+        "held-1".to_string(),
+        "https://client.example.invalid/d".to_string()
+    )));
 }
 
 /// REQ-WH-7, REQ-WH-9, REQ-SW-10 on a live `Db`, whichever backend.
