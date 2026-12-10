@@ -1,6 +1,6 @@
 # evmhot — System Specification
 
-**Version:** 0.2.13 · **Status:** draft for review · **Owner:** @pandres95
+**Version:** 0.2.14 · **Status:** draft for review · **Owner:** @pandres95
 
 ## 0. How to read this document
 
@@ -16,6 +16,7 @@ yet are marked **(not built)**, and `PLAN.md` §4 names the feature that builds 
 | Version | Date | Change |
 |---|---|---|
 | 0.1.0 | 2026-11-09 | The service as it ran: registration, detection, sweeps, faucet, webhooks, store, API |
+| 0.2.14 | 2026-12-10 | Clarification of `REQ-CL-6`: the HMAC key is the secret's UTF-8 bytes, never hex-decoded (as built) |
 | 0.2.13 | 2026-12-10 | Amendment 0010 A6 built: `POST /evm/sweep` records a release, the sweeper sends a released deposit on its own to its destination, and the list shows `releasing` and each release |
 | 0.2.12 | 2026-12-10 | Amendment 0010: held clients (`[clients.<name>]`): a client's token deposits are held until it commands a sweep, a listed sender's deposit goes to review (`held_sender`), HMAC-signed client routes, the signed list of a client's deposits; the commanded sweep (`POST /evm/sweep`) **(not built)** |
 | 0.2.11 | 2026-12-02 | Amendment 0008 R1 and `REQ-SW-13`, `REQ-SW-18`: a relay intent sent to review is watched like a sweep's; a late receipt of its own closes it and lifts the pause its review set |
@@ -482,7 +483,8 @@ more is owed (amendment 0004).
 Each is signed by a held client (§6.8): headers `X-Evmhot-Client`, `X-Evmhot-Timestamp` (Unix seconds) and
 `X-Evmhot-Signature`, the lowercase hex HMAC-SHA256 with the client's secret of `METHOD`, the request target exactly
 as sent (path and query, byte for byte), the timestamp header exactly, and the lowercase hex SHA-256 of the body,
-joined by `\n`. Amendment 0010 A4 gives the test vectors.
+joined by `\n`. The HMAC key is the secret's UTF-8 bytes as configured; a hex-looking secret is not
+decoded. Amendment 0010 A4 gives the test vectors.
 
 | Method and path | Request | Response |
 |---|---|---|
