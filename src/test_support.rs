@@ -49,6 +49,7 @@ pub fn test_chain_config(rpc_url: impl Into<String>) -> ChainConfig {
         allowed_token_addresses: HashSet::new(),
         token_treasuries: HashMap::new(),
         token_targets: HashMap::new(),
+        clients: Vec::new(),
     }
 }
 
@@ -92,6 +93,7 @@ pub fn test_config_multichain(
             test_chain_config_named("base", base_rpc),
             test_chain_config_named("polygon", polygon_rpc),
         ],
+        client_secrets: HashMap::new(),
     }
 }
 
@@ -117,6 +119,7 @@ pub fn test_config(db_path: impl Into<String>, rpc_url: impl Into<String>) -> Co
         legacy_chain: TEST_CHAIN.to_string(),
         db_read_pool_size: 20,
         chains: vec![test_chain_config(rpc_url)],
+        client_secrets: HashMap::new(),
     }
 }
 

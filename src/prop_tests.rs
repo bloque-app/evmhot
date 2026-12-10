@@ -234,6 +234,8 @@ impl Case {
         self.db
             .record_erc20_deposit_atomic(
                 &NewErc20Deposit {
+                    block_number: None,
+                    block_hash: None,
                     chain: TEST_CHAIN.into(),
                     tx_hash: tx.clone(),
                     log_index: id % 5,

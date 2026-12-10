@@ -533,6 +533,8 @@ impl Monitor {
             token_address: token_addr_str.clone(),
             token_symbol: token_info.symbol.clone(),
             from_address: Some(from_address_str.clone()),
+            block_number: log.block_number,
+            block_hash: log.block_hash.map(|h| h.to_string()),
         };
         // REQ-WH-7: the deposit and its webhook are one transaction.
         let is_new_deposit = self

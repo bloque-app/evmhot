@@ -305,3 +305,9 @@ BEGIN
   END IF;
 END
 $do$;
+
+-- Amendment 0010 A5 (mirrors migrations/V8__deposit_blocks.sql): the block of
+-- each inbound token transfer, listed to a held client.
+ALTER TABLE erc20_deposits ADD COLUMN IF NOT EXISTS block_number BIGINT;
+ALTER TABLE erc20_deposits ADD COLUMN IF NOT EXISTS block_hash TEXT;
+CREATE INDEX IF NOT EXISTS idx_erc20_deposits_account ON erc20_deposits (account_id);

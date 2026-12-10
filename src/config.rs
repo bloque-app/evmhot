@@ -475,6 +475,54 @@ fn default_block_fetch_concurrency() -> u64 {
 #[derive(Clone, Debug, Deserialize)]
 struct ChainsFile {
     chains: Vec<ChainConfigRaw>,
+    /// `[clients.<name>]` tables (amendment 0010 A1).
+    #[serde(default)]
+    clients: std::collections::BTreeMap<String, ClientRaw>,
+}
+
+/// A `[clients.<name>]` table, as written (amendment 0010 A1).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientRaw {
+    pub url: String,
+    pub secret_env: String,
+    #[serde(default)]
+    pub hold_senders: Vec<String>,
+    /// Network name -> token contract -> destination addresses.
+    #[serde(default)]
+    pub destinations:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, Vec<String>>>,
+}
+
+/// A client whose registrations' token deposits are held until it commands a
+/// sweep (`REQ-CL-1` to `REQ-CL-5`), as one network sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldClient {
+    pub name: String,
+    pub url: ClientUrl,
+    /// Name of the environment variable that holds the HMAC secret; the secret
+    /// itself is in `Config::client_secrets`, never here (`REQ-CL-2`).
+    pub secret_env: String,
+    /// Senders whose deposits go to review, never released (`REQ-CL-5`).
+    pub hold_senders: Vec<Address>,
+    /// Lowercased token contract on this network -> allowed destinations.
+    pub destinations: HashMap<String, Vec<Address>>,
+}
+
+impl HeldClient {
+    /// `REQ-CL-5`: exact 20-byte comparison; an unparsable sender is never held.
+    pub fn holds_sender(&self, from_address: Option<&str>) -> bool {
+        from_address
+            .and_then(|s| Address::from_str(s.trim()).ok())
+            .is_some_and(|a| self.hold_senders.contains(&a))
+    }
+
+    /// `REQ-CL-3`, `REQ-CL-8`: whether `to` is an allowed destination of `token`.
+    pub fn allows_destination(&self, token: &str, to: &Address) -> bool {
+        self.destinations
+            .get(&normalize_token_address(token))
+            .is_some_and(|d| d.contains(to))
+    }
 }
 
 /// Validated per-chain runtime configuration.
@@ -505,9 +553,19 @@ pub struct ChainConfig {
     pub token_treasuries: HashMap<String, String>,
     /// Lowercased token contract -> table-form sweep target.
     pub token_targets: HashMap<String, SweepTarget>,
+    /// Held clients (amendment 0010), the same on every network but for
+    /// their destinations.
+    pub clients: Vec<HeldClient>,
 }
 
 impl ChainConfig {
+    /// The client a registration belongs to, by its webhook URL (`REQ-CL-1`).
+    pub fn held_client(&self, registration_url: &str) -> Option<&HeldClient> {
+        self.clients
+            .iter()
+            .find(|c| c.url.matches(registration_url))
+    }
+
     /// Returns true when the allowlist is empty (tests only) or contains the normalized address.
     pub fn is_token_allowed(&self, token_address: &str) -> bool {
         self.allowed_token_addresses.is_empty()
@@ -599,6 +657,16 @@ impl ChainConfig {
             };
             lines.push(format!("{token} -> {dest} ({via})"));
         }
+        for c in &self.clients {
+            let destinations: usize = c.destinations.values().map(Vec::len).sum();
+            lines.push(format!(
+                "client {} {} -> held (REQ-CL-4); {} destination(s), {} hold_sender(s)",
+                c.name,
+                c.url,
+                destinations,
+                c.hold_senders.len()
+            ));
+        }
         lines
     }
 }
@@ -623,6 +691,40 @@ pub struct Config {
     /// registrations, so this should scale with the number of configured chains.
     pub db_read_pool_size: u32,
     pub chains: Vec<ChainConfig>,
+    /// Client name -> HMAC secret, read from each client's `secret_env` at
+    /// startup (`REQ-CL-2`). Never logged.
+    pub client_secrets: HashMap<String, ClientSecret>,
+}
+
+/// A client's HMAC secret. Its `Debug` never prints it (`REQ-CL-2`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ClientSecret(pub Vec<u8>);
+
+impl std::fmt::Debug for ClientSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ClientSecret(..)")
+    }
+}
+
+/// Reads each client's secret from the variable its `secret_env` names; an
+/// unset or empty variable fails the load (`REQ-CL-2`).
+pub fn read_client_secrets(
+    chains: &[ChainConfig],
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<HashMap<String, ClientSecret>> {
+    let mut out = HashMap::new();
+    for c in chains.first().map(|c| c.clients.as_slice()).unwrap_or(&[]) {
+        let value = lookup(&c.secret_env).unwrap_or_default();
+        if value.is_empty() {
+            bail!(
+                "clients.{}: the environment variable {} is unset or empty (REQ-CL-2)",
+                c.name,
+                c.secret_env
+            );
+        }
+        out.insert(c.name.clone(), ClientSecret(value.into_bytes()));
+    }
+    Ok(out)
 }
 
 impl Config {
@@ -666,6 +768,12 @@ impl Config {
         let chains_config_path =
             env::var("CHAINS_CONFIG").unwrap_or_else(|_| "chains.toml".to_string());
         let chains = load_chains_from_file(&chains_config_path)?;
+        // The offline gap scan serves no client, so it needs no secret.
+        let client_secrets = if require_mnemonics {
+            read_client_secrets(&chains, |k| env::var(k).ok())?
+        } else {
+            HashMap::new()
+        };
 
         Ok(Self {
             database_url,
@@ -681,6 +789,7 @@ impl Config {
             legacy_chain,
             db_read_pool_size,
             chains,
+            client_secrets,
         })
     }
 
@@ -706,15 +815,19 @@ pub fn load_chains_from_file(path: impl AsRef<Path>) -> Result<Vec<ChainConfig>>
 pub fn parse_chains_toml(content: &str) -> Result<Vec<ChainConfig>> {
     let file: ChainsFile =
         toml::from_str(content).context("Failed to parse chains.toml as TOML")?;
+    let ChainsFile {
+        chains: raw_chains,
+        clients: raw_clients,
+    } = file;
 
-    if file.chains.is_empty() {
+    if raw_chains.is_empty() {
         bail!("chains.toml must define at least one [[chains]] entry");
     }
 
     let mut names = HashSet::new();
-    let mut chains = Vec::with_capacity(file.chains.len());
+    let mut chains = Vec::with_capacity(raw_chains.len());
 
-    for raw in file.chains {
+    for raw in raw_chains {
         validate_chain_name(&raw.name)?;
 
         if !names.insert(raw.name.clone()) {
@@ -867,11 +980,111 @@ pub fn parse_chains_toml(content: &str) -> Result<Vec<ChainConfig>> {
             allowed_token_addresses,
             token_treasuries,
             token_targets,
+            clients: Vec::new(),
         });
     }
 
     check_cctp_destinations(&chains)?;
+    attach_clients(&mut chains, &raw_clients)?;
     Ok(chains)
+}
+
+/// Validates the `[clients.*]` tables and gives each network its view of them
+/// (`REQ-CL-1`, `REQ-CL-3`). Secrets are read in `Config::load_env`.
+fn attach_clients(
+    chains: &mut [ChainConfig],
+    raw: &std::collections::BTreeMap<String, ClientRaw>,
+) -> Result<()> {
+    let parse_address = |field: &str, s: &str| -> Result<Address> {
+        let t = s.trim();
+        if t.len() != 42 || !t.starts_with("0x") {
+            bail!("{field}: {s} is not a 20-byte 0x address");
+        }
+        Address::from_str(t).with_context(|| format!("{field}: {s} is not an address"))
+    };
+    let mut urls: Vec<(String, ClientUrl)> = Vec::new();
+    for (name, c) in raw {
+        let field = format!("clients.{name}");
+        if name.is_empty()
+            || name.len() > 32
+            || !name
+                .chars()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '-')
+        {
+            bail!("{field}: a client name matches [a-z0-9_-]{{1,32}}");
+        }
+        let url = ClientUrl::parse_config(&c.url).with_context(|| format!("{field}.url"))?;
+        if let Some((other, _)) = urls.iter().find(|(_, u)| *u == url) {
+            bail!("{field}.url is also clients.{other}.url (REQ-CL-1)");
+        }
+        for chain in chains.iter() {
+            for (token, target) in &chain.token_targets {
+                if target
+                    .cctp
+                    .as_ref()
+                    .is_some_and(|cc| cc.clients.contains(&url))
+                {
+                    bail!(
+                        "{field}.url is also a client of chain '{}' token_targets[{token}] (REQ-CL-1)",
+                        chain.name
+                    );
+                }
+            }
+        }
+        urls.push((name.clone(), url.clone()));
+        if c.secret_env.trim().is_empty() {
+            bail!("{field}.secret_env is required (REQ-CL-2)");
+        }
+        let mut hold_senders = Vec::with_capacity(c.hold_senders.len());
+        for s in &c.hold_senders {
+            hold_senders.push(parse_address(&format!("{field}.hold_senders"), s)?);
+        }
+        for network in c.destinations.keys() {
+            if !chains.iter().any(|ch| &ch.name == network) {
+                bail!("{field}.destinations.{network} is not a configured network (REQ-CL-3)");
+            }
+        }
+        for chain in chains.iter_mut() {
+            let mut destinations: HashMap<String, Vec<Address>> = HashMap::new();
+            if let Some(tokens) = c.destinations.get(&chain.name) {
+                for (token, list) in tokens {
+                    let token_norm = normalize_token_address(token);
+                    let dfield = format!("{field}.destinations.{}[{token}]", chain.name);
+                    if !chain.allowed_token_addresses.contains(&token_norm) {
+                        bail!("{dfield}: the token is not in allowed_token_addresses (REQ-CL-3)");
+                    }
+                    let mut parsed = Vec::with_capacity(list.len());
+                    for d in list {
+                        let a = parse_address(&dfield, d)?;
+                        // REQ-SW-8: a destination admits its token.
+                        let a_norm = a.to_string().to_lowercase();
+                        for (other, t) in &chain.token_targets {
+                            if t.admits_only
+                                && *other != token_norm
+                                && t.address.as_deref() == Some(a_norm.as_str())
+                            {
+                                bail!(
+                                    "{dfield}: {d} admits only token {other} (REQ-SW-8, REQ-CL-3)"
+                                );
+                            }
+                        }
+                        if !parsed.contains(&a) {
+                            parsed.push(a);
+                        }
+                    }
+                    destinations.insert(token_norm, parsed);
+                }
+            }
+            chain.clients.push(HeldClient {
+                name: name.clone(),
+                url: url.clone(),
+                secret_env: c.secret_env.trim().to_string(),
+                hold_senders: hold_senders.clone(),
+                destinations,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// One token target, as written, validated (`REQ-SW-6` to `REQ-SW-8`,
@@ -2045,5 +2258,181 @@ allowed_token_addresses = ["0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"]
                 "address = \"0xcccccccccccccccccccccccccccccccccccccccc\"\nadmits_only = true\nmin",
             );
         parse_chains_toml(&toml).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod held_client_config_tests {
+    //! Amendment 0010: `REQ-CL-1` to `REQ-CL-3`, and the exact address
+    //! comparisons of `REQ-CL-5` and `REQ-CL-8`.
+    use super::*;
+
+    const TOKEN: &str = "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359";
+    const DEST: &str = "0xabcd5e72ebc1cdba2f20233764eef08d5287ef01";
+
+    fn toml(clients: &str) -> String {
+        format!(
+            r#"
+[[chains]]
+name = "polygon"
+chain_id = 137
+rpc_url = "http://127.0.0.1:1"
+treasury_address = "0x1111111111111111111111111111111111111111"
+faucet_address = "0x2222222222222222222222222222222222222222"
+existential_deposit = "1"
+allowed_token_addresses = ["{TOKEN}"]
+block_offset_from_head = 0
+poll_interval = 1
+
+[[chains]]
+name = "base"
+chain_id = 8453
+rpc_url = "http://127.0.0.1:2"
+treasury_address = "0x1111111111111111111111111111111111111111"
+faucet_address = "0x2222222222222222222222222222222222222222"
+existential_deposit = "1"
+allowed_token_addresses = ["0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"]
+block_offset_from_head = 0
+poll_interval = 1
+{clients}"#
+        )
+    }
+
+    fn client(extra: &str) -> String {
+        format!(
+            r#"
+[clients.example]
+url = "https://client.example.invalid/evmhot/deposits"
+secret_env = "EVMHOT_CLIENT_EXAMPLE_SECRET"
+hold_senders = ["{DEST}"]
+{extra}
+[clients.example.destinations.polygon]
+"{TOKEN}" = ["{DEST}"]
+"#
+        )
+    }
+
+    #[test]
+    fn req_cl_1_a_client_is_parsed_onto_every_network_with_its_own_destinations() {
+        let chains = parse_chains_toml(&toml(&client(""))).unwrap();
+        let polygon = &chains[0];
+        let base = &chains[1];
+        let c = polygon
+            .held_client("https://CLIENT.example.invalid:443/evmhot/deposits")
+            .expect("normalized origin, exact path");
+        assert_eq!(c.name, "example");
+        assert!(polygon
+            .held_client("https://client.example.invalid/evmhot/deposits/")
+            .is_none());
+        assert!(polygon
+            .held_client("https://client.example.invalid/other")
+            .is_none());
+        assert!(c.allows_destination(TOKEN, &DEST.parse().unwrap()));
+        let b = base
+            .held_client("https://client.example.invalid/evmhot/deposits")
+            .unwrap();
+        assert!(b.destinations.is_empty(), "no destination on base");
+        assert!(polygon
+            .sweep_route_log_lines()
+            .iter()
+            .any(|l| l.starts_with("client example ")));
+    }
+
+    #[test]
+    fn req_cl_1_two_clients_with_one_url_are_refused() {
+        let two = format!(
+            "{}\n[clients.other]\nurl = \"https://client.example.invalid/evmhot/deposits\"\nsecret_env = \"X\"\n",
+            client("")
+        );
+        let err = parse_chains_toml(&toml(&two)).unwrap_err();
+        assert!(format!("{err:#}").contains("REQ-CL-1"), "{err:#}");
+    }
+
+    #[test]
+    fn req_cl_3_addresses_must_be_whole_20_byte_values() {
+        for bad in [
+            "0xabcd…ef01",
+            "0xabcd5e72ebc1cdba2f20233764eef08d5287ef0",
+            "abcd5e72ebc1cdba2f20233764eef08d5287ef01",
+            "0xabcd5e72ebc1cdba2f20233764eef08d5287ef01g",
+        ] {
+            let t = toml(
+                &client("").replace(&format!("[\"{DEST}\"]\n\n"), &format!("[\"{bad}\"]\n\n")),
+            );
+            assert!(parse_chains_toml(&t).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn req_cl_3_destinations_name_configured_networks_and_allowed_tokens() {
+        let unknown_net =
+            toml(&client("").replace("destinations.polygon", "destinations.arbitrum"));
+        assert!(
+            format!("{:#}", parse_chains_toml(&unknown_net).unwrap_err())
+                .contains("not a configured network")
+        );
+        let unknown_token = toml(&client("").replace(
+            &format!("\"{TOKEN}\" = "),
+            "\"0x0000000000000000000000000000000000000001\" = ",
+        ));
+        assert!(
+            format!("{:#}", parse_chains_toml(&unknown_token).unwrap_err())
+                .contains("allowed_token_addresses")
+        );
+    }
+
+    #[test]
+    fn req_cl_3_a_destination_must_admit_its_token() {
+        let mut t = toml(&client(""));
+        // The destination is a polygon target that admits only another token.
+        let second = "0xc2132d05d31c914a87c6611c10748aeb04b58e8f";
+        t = t.replacen(
+            &format!("allowed_token_addresses = [\"{TOKEN}\"]"),
+            &format!("allowed_token_addresses = [\"{TOKEN}\", \"{second}\"]"),
+            1,
+        );
+        t = t.replacen(
+            "[[chains]]\nname = \"base\"",
+            &format!(
+                "[chains.token_targets.\"{second}\"]\nkind = \"transfer\"\naddress = \"{DEST}\"\n\
+                 admits_only = true\n\n[[chains]]\nname = \"base\""
+            ),
+            1,
+        );
+        let err = parse_chains_toml(&t).unwrap_err();
+        assert!(format!("{err:#}").contains("REQ-SW-8"), "{err:#}");
+    }
+
+    #[test]
+    fn req_cl_2_an_unset_or_empty_secret_fails_the_load_and_debug_hides_it() {
+        let chains = parse_chains_toml(&toml(&client(""))).unwrap();
+        assert!(read_client_secrets(&chains, |_| None).is_err());
+        assert!(read_client_secrets(&chains, |_| Some(String::new())).is_err());
+        let secrets = read_client_secrets(&chains, |k| {
+            (k == "EVMHOT_CLIENT_EXAMPLE_SECRET").then(|| "s3cret".to_string())
+        })
+        .unwrap();
+        assert_eq!(secrets["example"].0, b"s3cret");
+        assert!(!format!("{:?}", secrets).contains("s3cret"));
+    }
+
+    #[test]
+    fn req_cl_5_req_cl_8_lookalike_addresses_never_match() {
+        let chains = parse_chains_toml(&toml(&client(""))).unwrap();
+        let c = chains[0]
+            .held_client("https://client.example.invalid/evmhot/deposits")
+            .unwrap();
+        // Same first and last four hex digits.
+        let lookalike = "0xabcd00000000000000000000000000000000ef01";
+        assert!(c.holds_sender(Some(DEST)));
+        assert!(c.holds_sender(Some(&DEST.to_uppercase().replace("0X", "0x"))));
+        assert!(!c.holds_sender(Some(lookalike)));
+        assert!(!c.holds_sender(Some("0xabcd")));
+        assert!(!c.holds_sender(None));
+        assert!(!c.allows_destination(TOKEN, &lookalike.parse().unwrap()));
+        assert!(!c.allows_destination(
+            "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+            &DEST.parse().unwrap()
+        ));
     }
 }

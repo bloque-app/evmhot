@@ -1,6 +1,6 @@
 # evmhot — System Specification
 
-**Version:** 0.2.11 · **Status:** draft for review · **Owner:** @pandres95
+**Version:** 0.2.12 · **Status:** draft for review · **Owner:** @pandres95
 
 ## 0. How to read this document
 
@@ -16,6 +16,7 @@ yet are marked **(not built)**, and `PLAN.md` §4 names the feature that builds 
 | Version | Date | Change |
 |---|---|---|
 | 0.1.0 | 2026-11-09 | The service as it ran: registration, detection, sweeps, faucet, webhooks, store, API |
+| 0.2.12 | 2026-12-10 | Amendment 0010: held clients (`[clients.<name>]`): a client's token deposits are held until it commands a sweep, a listed sender's deposit goes to review (`held_sender`), HMAC-signed client routes, the signed list of a client's deposits; the commanded sweep (`POST /evm/sweep`) **(not built)** |
 | 0.2.11 | 2026-12-02 | Amendment 0008 R1 and `REQ-SW-13`, `REQ-SW-18`: a relay intent sent to review is watched like a sweep's; a late receipt of its own closes it and lifts the pause its review set |
 | 0.2.10 | 2026-12-01 | Amendment 0009: the review window (64 blocks) and the watch after review (5,000 blocks) also need 128 s and 10,000 s of block time, so a chain with fast blocks does not shorten them (Base about 0.2 s and Polygon about 1.5 s per block, measured 1 Dec: on Polygon the windows grow to about 85 and about 6,667 blocks); a timestamp that cannot be read keeps the window open, raises `sweep_stuck` at twice the blocks, and closes it on blocks alone at ten times |
 | 0.2.9 | 2026-11-30 | Amendment 0008, revision R1: a part stops being relayed after 5 mined reverts until it is re-attested or relayed by someone else; a relay intent sent to review pauses that relayer and raises `sweep_review`; a relayer refuses to start when the deposit and faucet mnemonics derive the same address |
@@ -37,7 +38,7 @@ MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119, in normative text only.
 
 | Family | Meaning |
 |---|---|
-| `REQ-<AREA>-<n>` | A requirement. Areas: `RG` registration, `KY` keys and addresses, `DT` detection, `SW` sweeps, `FC` faucet, `WH` webhooks, `API` the HTTP surface, `ST` store, `OB` observability, `CF` configuration |
+| `REQ-<AREA>-<n>` | A requirement. Areas: `RG` registration, `KY` keys and addresses, `DT` detection, `SW` sweeps, `FC` faucet, `WH` webhooks, `API` the HTTP surface, `ST` store, `OB` observability, `CF` configuration, `CL` held clients |
 | `INV-<n>` | An invariant: true at every moment, not only after an operation |
 | `AC-<n>` | An acceptance check a test names |
 | `OQ-<n>` | An open question. Never resolved by implementing one of its options |
@@ -74,7 +75,8 @@ a host service.
 - What happens to swept funds after they reach the sweep target. A route that turns a sweep into value elsewhere
   belongs to the service that consumes the webhook.
 - Attributing a sweep to a party beyond the registration id and the deposit's sender. evmhot pushes no addresses to
-  other systems and keeps no list of permitted senders.
+  other systems and keeps no list of permitted senders. A held client's `hold_senders` (§6.8) names senders whose
+  deposits are never released, and admits no one.
 - Prices, conversions, fees charged to a party, refunds.
 - Custody of the sweep targets.
 - Payouts: sending funds from custody to a party, on any network. A `cctp_burn` sweep (§6.7) moves a deposit to its
@@ -184,7 +186,8 @@ One process. For each configured network it runs a **monitor** and a **sweeper**
 - `REQ-SW-2` A sweep goes to the token's sweep target on that network. A token with no target of its own uses the
   network's default target. The native coin always uses the default target. (Amendment 0008.) A `cctp_burn` target
   serves only its listed clients; every other registration's deposits of the token go to its `others` target
-  (`REQ-SW-19`). A `cctp_burn` target is never a network's default target.
+  (`REQ-SW-19`). A `cctp_burn` target is never a network's default target. A held client's token deposits go
+  nowhere until the client commands a sweep (`REQ-CL-4`, amendment 0010).
 - `REQ-SW-3` A token deposit whose address holds a zero balance of the token is retried for 10 passes and then marked
   swept with no sweep transaction. Native deposits have no such rule. It applies only to a group with no recorded sweep
   and no intent other than a failed, dropped or closed-by-operator one; when it settles a deposit whose keys have any
@@ -345,6 +348,34 @@ One process. For each configured network it runs a **monitor** and a **sweeper**
   Detection logs each deposit's route. Registration is unauthenticated, so a consumer MUST credit a `deposit_swept`
   only to a party its own records attribute it to, and park any other.
 
+### 6.8 Held clients (amendment 0010)
+
+A client is a `[clients.<name>]` table of the chains file: a `url`, the name of the environment variable holding its
+HMAC secret (`secret_env`), optional `hold_senders`, and `destinations` per network and token.
+
+- `REQ-CL-1` A registration belongs to a client when its webhook URL matches the client's `url` as a `cctp_burn`
+  client is matched (`REQ-SW-19`): the same normalized origin and exactly the same path. A registration belongs to at
+  most one client. The load MUST fail when two clients have the same `url`, or when a client's `url` is also a client
+  of a `cctp_burn` target.
+- `REQ-CL-2` The load MUST fail when `secret_env` is missing or names a variable that is unset or empty at startup.
+  The secret is kept in memory only, and never logged, stored or returned.
+- `REQ-CL-3` Every entry of `destinations` and `hold_senders` MUST parse as a 20-byte address. A `destinations` key
+  MUST be a configured network, and its token keys MUST be in that network's `allowed_token_addresses`. A destination
+  MUST admit its token (`REQ-SW-8`). Addresses are compared as 20-byte values, never as strings, prefixes or suffixes.
+- `REQ-CL-4` A token deposit of a registration that belongs to a client MUST NOT be swept unless the client commands
+  it (`REQ-CL-8`). It is detected and notified as before (`REQ-WH-1`), never routed to its token's target or under a
+  `cctp_burn` target, and its `deposit_swept` is never delivered to a notify URL (`REQ-WH-10`). Native-coin deposits
+  keep `REQ-SW-2`. Taking a client out of the configuration ends the hold of its deposits that have no release.
+- `REQ-CL-5` A held deposit whose stored sender equals an entry of its client's `hold_senders` MUST go to
+  `needs_review` with kind `held_sender` and raise `held_sender` (`REQ-OB-4`). A client never releases it.
+- `REQ-CL-8` **(not built)** A client's signed `POST /evm/sweep` records a release of one held deposit to one of its
+  destinations for that network and token, for the deposit's exact amount, keyed by the client's `operation_id`
+  (§9.3). A release is never changed or withdrawn by a client.
+- `REQ-CL-9` **(not built)** A released deposit MUST be swept on its own to its release's destination by a token
+  transfer, with intents and review as any sweep (§6.6). When the destination is a `transfer` target of the token,
+  its bounds apply (`REQ-SW-7`). Its `deposit_swept` goes to the registration's webhook URL only. The release is
+  stored, so a restart or a change of configuration never changes where a released deposit goes.
+
 ## 7. Finality and the detection height
 
 - `REQ-DT-7` In 0.1.0 the detection height is the network's newest block minus a configured offset (default 20).
@@ -442,6 +473,26 @@ never re-opening one. What is owed is then computed
 from recorded sweeps alone; retrying a review whose sweep in fact moved the funds is the operator's word that nothing
 more is owed (amendment 0004).
 
+### 9.3 Client routes (amendment 0010)
+
+Each is signed by a held client (§6.8): headers `X-Evmhot-Client`, `X-Evmhot-Timestamp` (Unix seconds) and
+`X-Evmhot-Signature`, the lowercase hex HMAC-SHA256 with the client's secret of `METHOD`, the request target exactly
+as sent (path and query, byte for byte), the timestamp header exactly, and the lowercase hex SHA-256 of the body,
+joined by `\n`. Amendment 0010 A4 gives the test vectors.
+
+| Method and path | Request | Response |
+|---|---|---|
+| `GET /evm/clients/{client}/deposits` | query `status` (`held` default, `releasing`, `swept`, `review`, `all`), `limit` (1 to 500, default 100), `cursor` | `200 {deposits, next_cursor}`, oldest first (amendment 0010 A5 lists the fields) |
+| `POST /evm/sweep` **(not built)** | `{operation_id, registration_id, deposit_id, to, amount}` | `202` the release; `200` on a retry with the same body; `400`, `404`, `409`, `422`, `503` as amendment 0010 A6 |
+
+- `REQ-CL-6` A client route MUST answer `401` when a header is missing, the client is unknown or not the one in the
+  path, the timestamp is more than 300 s from evmhot's clock, or the signature does not match, compared in constant
+  time, without saying which.
+- `REQ-CL-7` The list MUST hold the client's token deposits on every network, in the order they were recorded, with
+  `status` `held` (no release), `releasing`, `swept` or `review` (`needs_review` or `failed`, with `review_kind`). An
+  unknown `status`, a `limit` outside 1 to 500 or a malformed `cursor` is `400`. A cursor pages one reading of the list: a deposit
+  recorded meanwhile may take a place before it, so a client that polls MUST start each poll without a cursor.
+
 - `REQ-API-1` A standalone evmhot MUST serve §9.1 under `/evm` with exactly those shapes, so that existing clients only
   change their base URL. It MAY also serve per-network forms of `block_number` that take a `chain`.
 - `REQ-API-2` **(not built)** `POST /evm/block_number` MUST require the operator's bearer token.
@@ -464,7 +515,7 @@ more is owed (amendment 0004).
 - `REQ-OB-4` An alert is a log line starting `EVMHOT_ALERT kind=<kind> network=<network>`, with the deposit's identity
   and transaction where there are some. Kinds: `sweep_review`, `balance_shortfall`, `no_sender`, `pair_blocked`
   (review or failed blockers only), `dust`, `settled_without_sweep`, `native_sweep_failed`, `review_self_resolved`,
-  `sweep_stuck`, `notify_failed`, `faucet_low` (amendment 0007), `cctp_config` (amendment 0008), `contract_sender`, `sender_unchecked` (amendment 0008), `relay_failing` (amendment 0008), `cctp_unminted` (amendment 0008), and with `REQ-OB-1`/`REQ-OB-2` `lag` and `provider`. `dust` and `pair_blocked` are raised once per deposit
+  `sweep_stuck`, `notify_failed`, `faucet_low` (amendment 0007), `cctp_config` (amendment 0008), `held_sender` (amendment 0010), `contract_sender`, `sender_unchecked` (amendment 0008), `relay_failing` (amendment 0008), `cctp_unminted` (amendment 0008), and with `REQ-OB-1`/`REQ-OB-2` `lag` and `provider`. `dust` and `pair_blocked` are raised once per deposit
   and blocking state. (Amendment 0004.)
 - `REQ-FC-4` Per network, evmhot reads the faucet's balance every 5 minutes and raises `faucet_low` when it is below
   the chain's `faucet_low_balance` (wei; default 20 × `existential_deposit`; zero is refused at load): on the first
@@ -495,6 +546,8 @@ What this version does not protect, stated plainly:
 
 - `/register` and `/verify_transfer` are unauthenticated and rely on the network they are served on. Any caller there can
   register an id and choose its webhook URL, so evmhot will post to any address that caller names.
+- Any caller on the internal network can register an id with a held client's URL; its deposits are then that
+  client's, held and listed to it (amendment 0010).
 - Reorganisations are not handled: the detection height is the only protection (`REQ-DT-7`, `REQ-DT-8`).
 - Moving a cursor backwards replays detection; `INV-2` stops duplicate deposits, and delivered webhooks are not sent
   again.

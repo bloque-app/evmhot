@@ -513,6 +513,26 @@ impl Sweeper {
                 self.fail_keys(std::slice::from_ref(&deposit.key)).await?;
                 continue;
             }
+            if let Some(client) = self.chain.held_client(&webhook_url) {
+                if client.holds_sender(deposit.from_address.as_deref()) {
+                    // REQ-CL-5: a listed sender's deposit is never released.
+                    self.send_to_review(
+                        std::slice::from_ref(&deposit.key),
+                        "held_sender",
+                        None,
+                        false,
+                    )
+                    .await?;
+                    continue;
+                }
+                // REQ-CL-4: held for its client, whatever the token's target
+                // says, until the client commands a sweep (amendment 0010 A6).
+                debug!(
+                    "[{}] Holding ERC20 deposit {} for client {}",
+                    self.chain.name, deposit.key, client.name
+                );
+                continue;
+            }
             let token_target = self.chain.target_for_token(&deposit.token_address);
             // REQ-SW-2, REQ-SW-19: a cctp_burn token's deposit goes where its
             // stored route says, or, while none is stored, where its

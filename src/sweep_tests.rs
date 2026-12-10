@@ -490,6 +490,8 @@ impl Fixture {
             .db
             .record_erc20_deposit_atomic(
                 &NewErc20Deposit {
+                    block_number: None,
+                    block_hash: None,
                     chain: TEST_CHAIN.into(),
                     tx_hash: tx.into(),
                     log_index,
@@ -1756,6 +1758,8 @@ fn req_wh_7_failed_outbox_write_rolls_back_the_detected_deposit() {
         from_address: Some(SENDER_A.into()),
     };
     let token = NewErc20Deposit {
+        block_number: None,
+        block_hash: None,
         chain: TEST_CHAIN.into(),
         tx_hash: "0xtoken".into(),
         log_index: 4,
@@ -1823,6 +1827,8 @@ fn req_wh_7_failed_outbox_write_rolls_back_the_swept_mark() {
     for (tx, idx) in [("0xt1", 1u64), ("0xt2", 2)] {
         db.record_erc20_deposit_atomic(
             &NewErc20Deposit {
+                block_number: None,
+                block_hash: None,
                 chain: TEST_CHAIN.into(),
                 tx_hash: tx.into(),
                 log_index: idx,
@@ -4422,4 +4428,112 @@ async fn req_sw_13_the_start_timestamp_is_read_once_per_intent() {
     }
     assert!(watch_is_open(&fx));
     assert_eq!(rpc.numbered_reads() - before, 1, "the start block, once");
+}
+
+// ------------------------------------------------- REQ-CL-4, REQ-CL-5 (0010)
+
+/// `user_1` belongs to a held client; the token itself sweeps to `TARGET_A`.
+fn held_client(hold_senders: &[&str]) -> impl FnOnce(&mut crate::config::ChainConfig) {
+    let senders: Vec<alloy::primitives::Address> =
+        hold_senders.iter().map(|s| s.parse().unwrap()).collect();
+    move |chain| {
+        target_for(TOKEN, |t| t.per_transfer = true)(chain);
+        chain.clients.push(crate::config::HeldClient {
+            name: "example".into(),
+            url: crate::config::ClientUrl::parse_config(UNREACHABLE_WEBHOOK).unwrap(),
+            secret_env: "EVMHOT_CLIENT_EXAMPLE_SECRET".into(),
+            hold_senders: senders,
+            destinations: HashMap::new(),
+        });
+    }
+}
+
+#[tokio::test]
+async fn req_cl_4_a_clients_deposit_is_held_whatever_its_tokens_target_says() {
+    let fx = fixture();
+    fx.token_deposit("0xaaa", 1, "900", Some(SENDER_A));
+    let t1 = sweep_tx(81);
+    let rpc = Rpc::start(
+        900,
+        vec![t1.clone()],
+        vec![(
+            t1.clone(),
+            ok_receipt(&t1, 50, 1, TOKEN, &fx.addr, TARGET_A, 900),
+        )],
+    )
+    .await;
+    let held = fx.sweeper(&rpc, held_client(&[]));
+    for _ in 0..3 {
+        held.process_deposits_n(2).await.unwrap();
+    }
+    assert_eq!(rpc.sent(), 0, "a held client's deposit is never swept");
+    assert_eq!(fx.detected(), 1);
+    assert!(fx.swept_webhook("0xaaa:1").is_none());
+    assert_eq!(fx.db.get_review_kind(TEST_CHAIN, "0xaaa:1").unwrap(), None);
+
+    // A registration of no client keeps its token's target: the same
+    // configuration without the client sweeps it.
+    let plain = fx.sweeper(&rpc, target_for(TOKEN, |t| t.per_transfer = true));
+    plain.process_deposits_n(2).await.unwrap();
+    assert_eq!(rpc.sent(), 1);
+}
+
+#[tokio::test]
+async fn req_cl_5_a_listed_senders_deposit_goes_to_review_and_a_lookalike_stays_held() {
+    let fx = fixture();
+    // The listed sender, and one with the same first and last four hex digits.
+    let listed = "0xabcd000000000000000000000000000000002ca0";
+    let lookalike = "0xabcd111111111111111111111111111111112ca0";
+    fx.token_deposit("0xaaa", 1, "100", Some(listed));
+    fx.token_deposit("0xbbb", 2, "200", Some(lookalike));
+    // Mixed case is the same address.
+    fx.token_deposit(
+        "0xccc",
+        3,
+        "300",
+        Some("0xABCD000000000000000000000000000000002CA0"),
+    );
+    let rpc = Rpc::start(600, vec![], vec![]).await;
+    let held = fx.sweeper(&rpc, held_client(&[listed]));
+    held.process_deposits_n(2).await.unwrap();
+    assert_eq!(
+        fx.db
+            .get_review_kind(TEST_CHAIN, "0xaaa:1")
+            .unwrap()
+            .as_deref(),
+        Some("held_sender")
+    );
+    assert_eq!(
+        fx.db
+            .get_review_kind(TEST_CHAIN, "0xccc:3")
+            .unwrap()
+            .as_deref(),
+        Some("held_sender")
+    );
+    assert_eq!(fx.db.get_review_kind(TEST_CHAIN, "0xbbb:2").unwrap(), None);
+    assert_eq!(fx.detected(), 1, "the lookalike's deposit stays held");
+    assert_eq!(rpc.sent(), 0);
+    assert!(fx.swept_webhook("0xaaa:1").is_none());
+}
+
+#[tokio::test]
+async fn req_cl_7_detection_stores_the_transfers_block() {
+    let fx = fixture();
+    let (block, logs) = (
+        empty_block_rpc_response(),
+        json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": [transfer_log_json(TOKEN, SENDER_A, &fx.addr, 900, 3, &hash32(0xb2), 10, 0)]
+        }),
+    );
+    let server = monitor_rpc(block, logs, false).await;
+    monitor_for(&fx, &server).catch_up_once().await.unwrap();
+    let rows = fx
+        .db
+        .client_erc20_deposits(&["user_1".to_string()], &["detected"], 0, 10)
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].block_number.is_some(), "{rows:?}");
+    assert!(rows[0].block_hash.is_some(), "{rows:?}");
+    assert_eq!(rows[0].token_decimals, Some(6));
 }

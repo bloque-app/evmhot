@@ -307,6 +307,7 @@ pub fn migrations() -> Migrations<'static> {
         )),
         M::up(include_str!("../../migrations/V6__cctp_burn.sql")),
         M::up(include_str!("../../migrations/V7__cctp_burn_message.sql")),
+        M::up(include_str!("../../migrations/V8__deposit_blocks.sql")),
     ])
 }
 
@@ -1037,6 +1038,75 @@ impl Db {
         .map_err(Into::into)
     }
 
+    /// Every registration as `(id, webhook_url)` (amendment 0010).
+    pub fn list_registration_urls(&self) -> Result<Vec<(String, String)>> {
+        let conn = self.read.get()?;
+        let mut stmt = conn.prepare("SELECT id, webhook_url FROM accounts")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// `REQ-CL-7`: token deposits of these registrations with one of these
+    /// statuses, after `after` in insertion order, at most `limit`.
+    pub fn client_erc20_deposits(
+        &self,
+        account_ids: &[String],
+        statuses: &[&str],
+        after: i64,
+        limit: u32,
+    ) -> Result<Vec<super::ClientDepositRow>> {
+        if account_ids.is_empty() || statuses.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.read.get()?;
+        let ids = vec!["?"; account_ids.len()].join(",");
+        let st = vec!["?"; statuses.len()].join(",");
+        let sql = format!(
+            "SELECT d.rowid, d.chain, d.tx_hash, d.log_index, d.account_id, a.address, d.amount,
+                    d.token_address, d.token_symbol, m.decimals, d.status, d.review_kind,
+                    d.from_address, d.block_number, d.block_hash
+             FROM erc20_deposits d
+             JOIN accounts a ON a.id = d.account_id
+             LEFT JOIN token_metadata m ON m.chain = d.chain AND lower(m.token_address) = lower(d.token_address)
+             WHERE d.account_id IN ({ids}) AND d.status IN ({st}) AND d.rowid > ?
+             ORDER BY d.rowid LIMIT ?"
+        );
+        let mut values: Vec<rusqlite::types::Value> = account_ids
+            .iter()
+            .map(|s| rusqlite::types::Value::Text(s.clone()))
+            .collect();
+        values.extend(
+            statuses
+                .iter()
+                .map(|s| rusqlite::types::Value::Text((*s).to_string())),
+        );
+        values.push(rusqlite::types::Value::Integer(after));
+        values.push(rusqlite::types::Value::Integer(i64::from(limit)));
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(values), |r| {
+            Ok(super::ClientDepositRow {
+                seq: r.get(0)?,
+                chain: r.get(1)?,
+                tx_hash: r.get(2)?,
+                log_index: r.get::<_, i64>(3)? as u64,
+                account_id: r.get(4)?,
+                address: r.get(5)?,
+                amount: r.get(6)?,
+                token_address: r.get(7)?,
+                token_symbol: r.get(8)?,
+                token_decimals: r.get::<_, Option<i64>>(9)?.map(|d| d as u8),
+                status: r.get(10)?,
+                review_kind: r.get(11)?,
+                from_address: r.get(12)?,
+                block_number: r.get::<_, Option<i64>>(13)?.map(|n| n as u64),
+                block_hash: r.get(14)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
     pub fn list_registrations(&self) -> Result<Vec<(String, u32, String)>> {
         let conn = self.read.get()?;
         let mut stmt = conn.prepare(
@@ -1639,8 +1709,9 @@ impl Db {
             atomically(conn, |conn| {
                 conn.execute(
                     "INSERT OR IGNORE INTO erc20_deposits
-                     (chain, tx_hash, log_index, account_id, amount, token_address, token_symbol, status, from_address)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'detected', ?8)",
+                     (chain, tx_hash, log_index, account_id, amount, token_address, token_symbol, status, from_address,
+                      block_number, block_hash)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'detected', ?8, ?9, ?10)",
                     params![
                         deposit.chain,
                         deposit.tx_hash,
@@ -1649,7 +1720,9 @@ impl Db {
                         deposit.amount,
                         deposit.token_address,
                         deposit.token_symbol,
-                        deposit.from_address
+                        deposit.from_address,
+                        deposit.block_number.map(|n| n as i64),
+                        deposit.block_hash
                     ],
                 )?;
                 let is_new = conn.changes() == 1;

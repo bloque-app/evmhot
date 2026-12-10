@@ -1,19 +1,23 @@
 use axum::{
     async_trait,
+    body::Bytes,
+    extract::OriginalUri,
     extract::{
         rejection::{JsonRejection, PathRejection},
         FromRequest, FromRequestParts, Request,
     },
     extract::{Json, State},
-    http::{header::AUTHORIZATION, request::Parts, HeaderMap, StatusCode},
+    http::{header::AUTHORIZATION, request::Parts, HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Router,
 };
 use evmhot::{
-    config::Config, db::WriteQueueError, HotWalletService, RegisterRequest, RegisterResponse,
-    RetrySweepRequest, RetrySweepResponse, RetryWebhookRequest, RetryWebhookResponse,
-    VerifyTransferRequest, VerifyTransferResponse,
+    clients::{self, ClientDepositsPage, SignedHeaders},
+    config::Config,
+    db::WriteQueueError,
+    HotWalletService, RegisterRequest, RegisterResponse, RetrySweepRequest, RetrySweepResponse,
+    RetryWebhookRequest, RetryWebhookResponse, VerifyTransferRequest, VerifyTransferResponse,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -90,6 +94,7 @@ fn router(service: Arc<HotWalletService>, default_chain: String) -> Router {
             "/evm/chains/:chain/block_number",
             get(get_chain_block_number).post(set_chain_block_number),
         )
+        .route("/evm/clients/:client/deposits", get(client_deposits))
         .route("/admin/retry_sweeps", post(retry_sweeps))
         .route("/admin/retry_webhooks", post(retry_webhooks))
         // Unknown paths and wrong methods answer like every other error (SPEC section 9.1).
@@ -232,6 +237,62 @@ fn authorize_admin(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError
         return Err(ApiError::Unauthorized("Unauthorized".to_string()));
     }
     Ok(())
+}
+
+/// `REQ-CL-6`: the signing client, or `401` without saying which check failed.
+fn authorize_client(
+    state: &AppState,
+    headers: &HeaderMap,
+    path_client: Option<&str>,
+    method: &Method,
+    uri: &axum::http::Uri,
+    body: &[u8],
+) -> Result<String, ApiError> {
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    // The request target exactly as sent (amendment 0010 A4).
+    let path_with_query = uri
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or_else(|| uri.path());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_default();
+    clients::verify(
+        state.service.config(),
+        &SignedHeaders {
+            client: header("x-evmhot-client"),
+            timestamp: header("x-evmhot-timestamp"),
+            signature: header("x-evmhot-signature"),
+        },
+        path_client,
+        method.as_str(),
+        path_with_query,
+        body,
+        now,
+    )
+    .map(str::to_string)
+    .ok_or_else(|| ApiError::Unauthorized("Unauthorized".to_string()))
+}
+
+/// `GET /evm/clients/{client}/deposits` (`REQ-CL-7`).
+async fn client_deposits(
+    State(state): State<AppState>,
+    ApiPath(client): ApiPath<String>,
+    OriginalUri(uri): OriginalUri,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<ClientDepositsPage>, ApiError> {
+    let client = authorize_client(&state, &headers, Some(&client), &method, &uri, &body)?;
+    let query = clients::parse_list_query(uri.query())
+        .map_err(|m| ApiError::Client(StatusCode::BAD_REQUEST, m))?;
+    state
+        .service
+        .client_deposits(&client, query)
+        .await
+        .map(Json)
+        .map_err(|e| map_write_error(e, "Failed to list client deposits"))
 }
 
 async fn retry_sweeps(
@@ -411,6 +472,7 @@ allowed_token_addresses = ["0x1111111111111111111111111111111111111111"]
             legacy_chain: "polygon".to_string(),
             db_read_pool_size: 4,
             chains: parse_chains_toml(&chains_toml(&rpc.uri())).unwrap(),
+            client_secrets: Default::default(),
         };
         let default = resolve_default_chain(&config, default_chain);
         let service = HotWalletService::new(config).await.unwrap();
@@ -928,6 +990,240 @@ allowed_token_addresses = ["0x1111111111111111111111111111111111111111"]
             None,
         )
         .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    // ------------------------------------------------ REQ-CL-6, REQ-CL-7 (0010)
+
+    const CLIENT_URL: &str = "https://client.example.invalid/evmhot/deposits";
+    const CLIENT_SECRET: &[u8] = b"api-test-secret-not-for-use";
+    const CLIENT_TOKEN: &str = "0x1111111111111111111111111111111111111111";
+
+    async fn client_harness() -> (Router, Arc<HotWalletService>, NamedTempFile, MockServer) {
+        let rpc = MockServer::start().await;
+        let db = NamedTempFile::new().unwrap();
+        let toml = format!(
+            "{}\n[clients.example]\nurl = \"{CLIENT_URL}\"\nsecret_env = \"UNUSED_IN_TESTS\"\n",
+            chains_toml(&rpc.uri())
+        );
+        let mut client_secrets = std::collections::HashMap::new();
+        client_secrets.insert(
+            "example".to_string(),
+            evmhot::config::ClientSecret(CLIENT_SECRET.to_vec()),
+        );
+        let config = Config {
+            database_url: db.path().to_str().unwrap().to_string(),
+            mnemonic: DEV_MNEMONIC.to_string(),
+            faucet_mnemonic: DEV_MNEMONIC.to_string(),
+            port: 0,
+            webhook_jwt_token: Some("dev-admin-token".to_string()),
+            webhook_max_retries: 5,
+            webhook_retry_delay_ms: 1000,
+            webhook_retry_poll_interval_secs: 30,
+            webhook_retry_batch_size: 50,
+            webhook_lease_seconds: 60,
+            legacy_chain: "polygon".to_string(),
+            db_read_pool_size: 4,
+            chains: parse_chains_toml(&toml).unwrap(),
+            client_secrets,
+        };
+        let service = Arc::new(HotWalletService::new(config).await.unwrap());
+        (router(service.clone(), "polygon".into()), service, db, rpc)
+    }
+
+    async fn signed_get(
+        app: &Router,
+        client: &str,
+        path: &str,
+        secret: &[u8],
+    ) -> (StatusCode, String) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .to_string();
+        let sig = clients::sign(secret, "GET", path, &ts, b"");
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(path)
+            .header("x-evmhot-client", client)
+            .header("x-evmhot-timestamp", ts)
+            .header("x-evmhot-signature", sig)
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    fn deposit(
+        tx: &str,
+        log_index: u64,
+        account: &str,
+        block: Option<u64>,
+    ) -> evmhot::db::NewErc20Deposit {
+        evmhot::db::NewErc20Deposit {
+            chain: "polygon".into(),
+            tx_hash: tx.into(),
+            log_index,
+            account_id: account.into(),
+            amount: "5000000".into(),
+            token_address: CLIENT_TOKEN.into(),
+            token_symbol: "USDC".into(),
+            from_address: Some("0x00000000000000000000000000000000000a11ce".into()),
+            block_number: block,
+            block_hash: block.map(|_| format!("0x{:064x}", 7)),
+        }
+    }
+
+    #[tokio::test]
+    async fn req_cl_7_signed_list_of_a_clients_deposits_only() {
+        let (app, service, _db, _rpc) = client_harness().await;
+        for (id, url) in [
+            ("r1", CLIENT_URL),
+            ("r2", "https://someone.example.invalid/hook"),
+        ] {
+            let (status, _) = call(
+                &app,
+                Method::POST,
+                "/evm/register",
+                Some(json!({"id": id, "webhook_url": url})),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let db = service.db();
+        db.store_token_metadata("polygon", CLIENT_TOKEN, "USDC", 6, "USD Coin")
+            .unwrap();
+        for d in [
+            deposit("0xa1", 3, "r1", Some(900)),
+            deposit("0xb2", 1, "r2", Some(901)),
+            deposit("0xc3", 0, "r1", None),
+        ] {
+            assert!(db.record_erc20_deposit_atomic(&d, None).unwrap());
+        }
+
+        let path = "/evm/clients/example/deposits";
+        let (status, body) = signed_get(&app, "example", path, CLIENT_SECRET).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v = json_body(&body);
+        let list = v["deposits"].as_array().unwrap();
+        assert_eq!(list.len(), 2, "only the client's registrations: {body}");
+        assert_eq!(list[0]["id"], "polygon:0xa1:3");
+        assert_eq!(list[1]["id"], "polygon:0xc3:0");
+        assert!(v["next_cursor"].is_null());
+        let first = &list[0];
+        assert_eq!(
+            keys(first),
+            vec![
+                "address",
+                "amount",
+                "block_hash",
+                "block_number",
+                "chain",
+                "chain_id",
+                "from_address",
+                "id",
+                "log_index",
+                "registration_id",
+                "release",
+                "review_kind",
+                "status",
+                "token_address",
+                "token_decimals",
+                "token_symbol",
+                "tx_hash",
+            ]
+        );
+        assert_eq!(first["registration_id"], "r1");
+        assert_eq!(first["chain_id"], 137);
+        assert_eq!(first["block_number"], 900);
+        assert_eq!(first["token_decimals"], 6);
+        assert_eq!(first["status"], "held");
+        assert!(first["release"].is_null());
+        assert!(list[1]["block_number"].is_null());
+
+        // Paging, oldest first.
+        let (_, body) =
+            signed_get(&app, "example", &format!("{path}?limit=1"), CLIENT_SECRET).await;
+        let page = json_body(&body);
+        assert_eq!(page["deposits"].as_array().unwrap().len(), 1);
+        let cursor = page["next_cursor"]
+            .as_str()
+            .expect("a next page")
+            .to_string();
+        let (_, body) = signed_get(
+            &app,
+            "example",
+            &format!("{path}?limit=1&cursor={cursor}"),
+            CLIENT_SECRET,
+        )
+        .await;
+        let page = json_body(&body);
+        assert_eq!(page["deposits"][0]["id"], "polygon:0xc3:0");
+        assert!(page["next_cursor"].is_null());
+
+        // A deposit in review is listed under review, with its kind.
+        db.mark_erc20_deposits_needs_review_for_keys(
+            "polygon",
+            &["0xa1:3".to_string()],
+            "held_sender",
+        )
+        .unwrap();
+        let (_, body) = signed_get(
+            &app,
+            "example",
+            &format!("{path}?status=review"),
+            CLIENT_SECRET,
+        )
+        .await;
+        let v = json_body(&body);
+        assert_eq!(v["deposits"].as_array().unwrap().len(), 1);
+        assert_eq!(v["deposits"][0]["status"], "review");
+        assert_eq!(v["deposits"][0]["review_kind"], "held_sender");
+        let (_, body) = signed_get(
+            &app,
+            "example",
+            &format!("{path}?status=all"),
+            CLIENT_SECRET,
+        )
+        .await;
+        assert_eq!(json_body(&body)["deposits"].as_array().unwrap().len(), 2);
+
+        // 400 after a valid signature.
+        let (status, body) = signed_get(
+            &app,
+            "example",
+            &format!("{path}?status=pending"),
+            CLIENT_SECRET,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(keys(&json_body(&body)), vec!["error", "status"]);
+    }
+
+    #[tokio::test]
+    async fn req_cl_6_unsigned_wrongly_signed_or_other_clients_requests_are_401() {
+        let (app, _service, _db, _rpc) = client_harness().await;
+        let path = "/evm/clients/example/deposits";
+        let (status, body) = call(&app, Method::GET, path, None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(keys(&json_body(&body)), vec!["error", "status"]);
+        let (status, _) = signed_get(&app, "example", path, b"another-secret").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // Signed by a known client for another client's path.
+        let (status, _) = signed_get(
+            &app,
+            "example",
+            "/evm/clients/other/deposits",
+            CLIENT_SECRET,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // The admin bearer token is not a client's signature.
+        let (status, _) = call(&app, Method::GET, path, None, Some("dev-admin-token")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 }
