@@ -308,6 +308,7 @@ pub fn migrations() -> Migrations<'static> {
         M::up(include_str!("../../migrations/V6__cctp_burn.sql")),
         M::up(include_str!("../../migrations/V7__cctp_burn_message.sql")),
         M::up(include_str!("../../migrations/V8__deposit_blocks.sql")),
+        M::up(include_str!("../../migrations/V9__releases.sql")),
     ])
 }
 
@@ -1038,6 +1039,155 @@ impl Db {
         .map_err(Into::into)
     }
 
+    pub fn insert_release(&self, release: &super::Release) -> Result<super::ReleaseInsert> {
+        let (tx_hash, log_index) = parse_local_key(&release.deposit_key)?;
+        let release = release.clone();
+        self.with_write(move |conn| {
+            atomically(conn, |conn| {
+                let existing = conn
+                    .query_row(
+                        "SELECT chain, tx_hash, log_index, registration_id, to_address, amount, requested_at
+                         FROM releases WHERE client = ?1 AND operation_id = ?2",
+                        params![release.client, release.operation_id],
+                        |r| {
+                            let tx: String = r.get(1)?;
+                            let li: i64 = r.get(2)?;
+                            Ok(super::Release {
+                                client: release.client.clone(),
+                                operation_id: release.operation_id.clone(),
+                                chain: r.get(0)?,
+                                deposit_key: format!("{tx}:{li}"),
+                                registration_id: r.get(3)?,
+                                to_address: r.get(4)?,
+                                amount: r.get(5)?,
+                                requested_at: r.get(6)?,
+                            })
+                        },
+                    )
+                    .optional()?;
+                if let Some(existing) = existing {
+                    return Ok(super::ReleaseInsert::OperationExists(existing));
+                }
+                let taken: Option<i64> = conn
+                    .query_row(
+                        "SELECT seq FROM releases WHERE chain = ?1 AND tx_hash = ?2 AND log_index = ?3",
+                        params![release.chain, tx_hash, log_index],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if taken.is_some() {
+                    return Ok(super::ReleaseInsert::DepositReleased);
+                }
+                let status: Option<String> = conn
+                    .query_row(
+                        "SELECT status FROM erc20_deposits WHERE chain = ?1 AND tx_hash = ?2 AND log_index = ?3",
+                        params![release.chain, tx_hash, log_index],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if status.as_deref() != Some("detected") {
+                    return Ok(super::ReleaseInsert::NotHeld);
+                }
+                conn.execute(
+                    "INSERT INTO releases (client, operation_id, chain, tx_hash, log_index, registration_id,
+                                           to_address, amount, requested_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        release.client,
+                        release.operation_id,
+                        release.chain,
+                        tx_hash,
+                        log_index,
+                        release.registration_id,
+                        release.to_address,
+                        release.amount,
+                        release.requested_at
+                    ],
+                )?;
+                Ok(super::ReleaseInsert::Inserted)
+            })
+        })
+    }
+
+    pub fn get_release_by_operation(
+        &self,
+        client: &str,
+        operation_id: &str,
+    ) -> Result<Option<super::Release>> {
+        let conn = self.read.get()?;
+        conn.query_row(
+            "SELECT chain, tx_hash, log_index, registration_id, to_address, amount, requested_at
+             FROM releases WHERE client = ?1 AND operation_id = ?2",
+            params![client, operation_id],
+            |r| {
+                let tx: String = r.get(1)?;
+                let li: i64 = r.get(2)?;
+                Ok(super::Release {
+                    client: client.to_string(),
+                    operation_id: operation_id.to_string(),
+                    chain: r.get(0)?,
+                    deposit_key: format!("{tx}:{li}"),
+                    registration_id: r.get(3)?,
+                    to_address: r.get(4)?,
+                    amount: r.get(5)?,
+                    requested_at: r.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// `(account_id, amount, token_address, status, from_address)` of a token deposit.
+    pub fn get_erc20_deposit_brief(
+        &self,
+        chain: &str,
+        local_key: &str,
+    ) -> Result<Option<super::DepositBrief>> {
+        let (tx_hash, log_index) = parse_local_key(local_key)?;
+        let conn = self.read.get()?;
+        conn.query_row(
+            "SELECT account_id, amount, token_address, status, from_address FROM erc20_deposits
+             WHERE chain = ?1 AND tx_hash = ?2 AND log_index = ?3",
+            params![chain, tx_hash, log_index],
+            |r| {
+                Ok(super::DepositBrief {
+                    account_id: r.get(0)?,
+                    amount: r.get(1)?,
+                    token_address: r.get(2)?,
+                    status: r.get(3)?,
+                    from_address: r.get(4)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn get_release(&self, chain: &str, local_key: &str) -> Result<Option<super::Release>> {
+        let (tx_hash, log_index) = parse_local_key(local_key)?;
+        let conn = self.read.get()?;
+        conn.query_row(
+            "SELECT client, operation_id, registration_id, to_address, amount, requested_at
+             FROM releases WHERE chain = ?1 AND tx_hash = ?2 AND log_index = ?3",
+            params![chain, tx_hash, log_index],
+            |r| {
+                Ok(super::Release {
+                    client: r.get(0)?,
+                    operation_id: r.get(1)?,
+                    chain: chain.to_string(),
+                    deposit_key: local_key.to_string(),
+                    registration_id: r.get(2)?,
+                    to_address: r.get(3)?,
+                    amount: r.get(4)?,
+                    requested_at: r.get(5)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     /// Every registration as `(id, webhook_url)` (amendment 0010).
     pub fn list_registration_urls(&self) -> Result<Vec<(String, String)>> {
         let conn = self.read.get()?;
@@ -1053,23 +1203,31 @@ impl Db {
         &self,
         account_ids: &[String],
         statuses: &[&str],
+        released: Option<bool>,
         after: i64,
         limit: u32,
     ) -> Result<Vec<super::ClientDepositRow>> {
         if account_ids.is_empty() || statuses.is_empty() {
             return Ok(Vec::new());
         }
+        let release_filter = match released {
+            None => "",
+            Some(true) => "AND r.seq IS NOT NULL",
+            Some(false) => "AND r.seq IS NULL",
+        };
         let conn = self.read.get()?;
         let ids = vec!["?"; account_ids.len()].join(",");
         let st = vec!["?"; statuses.len()].join(",");
         let sql = format!(
             "SELECT d.rowid, d.chain, d.tx_hash, d.log_index, d.account_id, a.address, d.amount,
                     d.token_address, d.token_symbol, m.decimals, d.status, d.review_kind,
-                    d.from_address, d.block_number, d.block_hash
+                    d.from_address, d.block_number, d.block_hash,
+                    r.client, r.operation_id, r.registration_id, r.to_address, r.amount, r.requested_at
              FROM erc20_deposits d
              JOIN accounts a ON a.id = d.account_id
              LEFT JOIN token_metadata m ON m.chain = d.chain AND lower(m.token_address) = lower(d.token_address)
-             WHERE d.account_id IN ({ids}) AND d.status IN ({st}) AND d.rowid > ?
+             LEFT JOIN releases r ON r.chain = d.chain AND r.tx_hash = d.tx_hash AND r.log_index = d.log_index
+             WHERE d.account_id IN ({ids}) AND d.status IN ({st}) {release_filter} AND d.rowid > ?
              ORDER BY d.rowid LIMIT ?"
         );
         let mut values: Vec<rusqlite::types::Value> = account_ids
@@ -1085,6 +1243,22 @@ impl Db {
         values.push(rusqlite::types::Value::Integer(i64::from(limit)));
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(values), |r| {
+            let chain: String = r.get(1)?;
+            let tx_hash: String = r.get(2)?;
+            let log_index = r.get::<_, i64>(3)? as u64;
+            let release = match r.get::<_, Option<String>>(15)? {
+                None => None,
+                Some(client) => Some(super::Release {
+                    client,
+                    operation_id: r.get(16)?,
+                    chain: chain.clone(),
+                    deposit_key: format!("{tx_hash}:{log_index}"),
+                    registration_id: r.get(17)?,
+                    to_address: r.get(18)?,
+                    amount: r.get(19)?,
+                    requested_at: r.get(20)?,
+                }),
+            };
             Ok(super::ClientDepositRow {
                 seq: r.get(0)?,
                 chain: r.get(1)?,
@@ -1101,6 +1275,7 @@ impl Db {
                 from_address: r.get(12)?,
                 block_number: r.get::<_, Option<i64>>(13)?.map(|n| n as u64),
                 block_hash: r.get(14)?,
+                release,
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()

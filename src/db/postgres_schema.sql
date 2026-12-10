@@ -311,3 +311,21 @@ $do$;
 ALTER TABLE erc20_deposits ADD COLUMN IF NOT EXISTS block_number BIGINT;
 ALTER TABLE erc20_deposits ADD COLUMN IF NOT EXISTS block_hash TEXT;
 CREATE INDEX IF NOT EXISTS idx_erc20_deposits_account ON erc20_deposits (account_id);
+
+-- Amendment 0010 A6 (mirrors migrations/V9__releases.sql): a held client's
+-- commanded sweep of one deposit.
+CREATE TABLE IF NOT EXISTS releases (
+  seq BIGSERIAL PRIMARY KEY,
+  client TEXT NOT NULL,
+  operation_id TEXT NOT NULL,
+  chain TEXT NOT NULL,
+  tx_hash TEXT NOT NULL,
+  log_index BIGINT NOT NULL,
+  registration_id TEXT NOT NULL,
+  to_address TEXT NOT NULL,
+  amount TEXT NOT NULL,
+  requested_at BIGINT NOT NULL,
+  UNIQUE (client, operation_id),
+  UNIQUE (chain, tx_hash, log_index)
+);
+

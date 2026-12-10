@@ -1,7 +1,7 @@
 # Amendment 0010 — held clients and commanded sweeps
 
-**Status:** A1 to A5 and A7 applied to `SPEC.md` 0.2.12 and built by F-006 (first pull request). A6 is applied as
-**(not built)** and is built by F-006's second pull request. A8 is a proposal, not ruled, and is not built.
+**Status:** A1 to A5 and A7 applied to `SPEC.md` 0.2.12 and built by F-006 (first pull request). A6 applied to
+`SPEC.md` 0.2.13 and built by F-006's second pull request. A8 is a proposal, not ruled, and is not built.
 **Target:** `SPEC.md` 0.2.11
 **Date:** 2026-12-10
 **Rulings applied:** R20, R21 (`notes/RULINGS.md`).
@@ -141,7 +141,7 @@ Each deposit:
 `held` is a held deposit with no release; `releasing` has a release and is not yet swept; `swept` is swept; `review`
 is in `needs_review` or `failed`.
 
-## A6 — commanded sweeps **(not built)**
+## A6 — commanded sweeps
 
 `POST /evm/sweep`, signed (A4), body `{operation_id, registration_id, deposit_id, to, amount}`.
 
@@ -166,6 +166,9 @@ is in `needs_review` or `failed`.
   that target's `min` and `max` apply (`REQ-SW-7`) and a release below its `min` is `422` at the request. Its
   `deposit_swept` goes to the registration's webhook URL only, never to a notify URL.
 - The release is stored, so a restart or a change of configuration never changes where a released deposit goes.
+- While a release is open, no sweep that takes the address's whole balance of the token, and no `cctp_burn` sweep
+  that would spend the released amount, is sent.
+- A released deposit with no recorded sender goes to review as `no_sender`, as for any `per_transfer` target.
 
 ## A7 — identifiers and surface
 

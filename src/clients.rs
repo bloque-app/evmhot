@@ -2,7 +2,7 @@
 //! a client's token deposits (`REQ-CL-7`).
 
 use crate::config::{ClientSecret, Config, HeldClient};
-use crate::db::{ClientDepositRow, Db};
+use crate::db::{ClientDepositRow, Db, Release, SweepRecord};
 use hmac::{Hmac, Mac};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -100,15 +100,16 @@ impl StatusFilter {
         })
     }
 
-    /// The stored statuses it covers. A release (A6) is not built, so a held
-    /// client's `detected` deposit is held and nothing is releasing yet.
-    fn stored(self) -> &'static [&'static str] {
+    /// The stored statuses it covers, and whether a release is required
+    /// (`Some(true)`), refused (`Some(false)`) or either (`None`): a
+    /// `detected` deposit is `held` without a release and `releasing` with one.
+    fn stored(self) -> (&'static [&'static str], Option<bool>) {
         match self {
-            Self::Held => &["detected"],
-            Self::Releasing => &[],
-            Self::Swept => &["swept"],
-            Self::Review => &["needs_review", "failed"],
-            Self::All => &["detected", "swept", "needs_review", "failed"],
+            Self::Held => (&["detected"], Some(false)),
+            Self::Releasing => (&["detected"], Some(true)),
+            Self::Swept => (&["swept"], None),
+            Self::Review => (&["needs_review", "failed"], None),
+            Self::All => (&["detected", "swept", "needs_review", "failed"], None),
         }
     }
 }
@@ -180,8 +181,55 @@ pub struct ClientDeposit {
     pub amount: String,
     pub status: &'static str,
     pub review_kind: Option<String>,
-    /// Always `null` until releases are built (amendment 0010 A6).
-    pub release: Option<serde_json::Value>,
+    /// The release, if the client commanded one (amendment 0010 A6).
+    pub release: Option<ReleaseView>,
+}
+
+/// A release as listed (`REQ-CL-7`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ReleaseView {
+    pub operation_id: String,
+    pub to: String,
+    pub amount: String,
+    /// Unix seconds.
+    pub requested_at: i64,
+    /// The `deposit_swept` 1.0.0 entries recorded so far.
+    pub sweeps: Vec<SweepView>,
+}
+
+/// One sweep of a release, as `deposit_swept` 1.0.0 names its fields.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SweepView {
+    pub sweep_tx_hash: String,
+    pub sweep_block_number: u64,
+    pub sweep_block_hash: String,
+    pub sweep_log_index: u64,
+    pub sweep_amount: String,
+    pub sweep_target: Option<String>,
+}
+
+pub(crate) fn sweep_views(sweeps: Vec<SweepRecord>) -> Vec<SweepView> {
+    sweeps
+        .into_iter()
+        .map(|s| SweepView {
+            sweep_tx_hash: s.sweep_tx_hash,
+            sweep_block_number: s.sweep_block_number,
+            sweep_block_hash: s.sweep_block_hash,
+            sweep_log_index: s.sweep_log_index,
+            sweep_amount: s.sweep_amount,
+            sweep_target: s.sweep_target,
+        })
+        .collect()
+}
+
+fn release_view(db: &Db, release: &Release) -> anyhow::Result<ReleaseView> {
+    Ok(ReleaseView {
+        operation_id: release.operation_id.clone(),
+        to: release.to_address.clone(),
+        amount: release.amount.clone(),
+        requested_at: release.requested_at,
+        sweeps: sweep_views(db.get_sweeps(&release.chain, &release.deposit_key)?),
+    })
 }
 
 /// A page of `REQ-CL-7`.
@@ -191,8 +239,13 @@ pub struct ClientDepositsPage {
     pub next_cursor: Option<String>,
 }
 
-fn listed(row: ClientDepositRow, config: &Config) -> ClientDeposit {
+fn listed(db: &Db, row: ClientDepositRow, config: &Config) -> anyhow::Result<ClientDeposit> {
+    let release = match &row.release {
+        Some(r) => Some(release_view(db, r)?),
+        None => None,
+    };
     let (status, review_kind) = match row.status.as_str() {
+        "detected" if release.is_some() => ("releasing", None),
         "detected" => ("held", None),
         "swept" => ("swept", None),
         "failed" => (
@@ -201,7 +254,7 @@ fn listed(row: ClientDepositRow, config: &Config) -> ClientDeposit {
         ),
         _ => ("review", row.review_kind),
     };
-    ClientDeposit {
+    Ok(ClientDeposit {
         id: format!("{}:{}:{}", row.chain, row.tx_hash, row.log_index),
         chain_id: config.chain(&row.chain).map(|c| c.chain_id),
         registration_id: row.account_id,
@@ -218,8 +271,16 @@ fn listed(row: ClientDepositRow, config: &Config) -> ClientDeposit {
         amount: row.amount,
         status,
         review_kind,
-        release: None,
-    }
+        release,
+    })
+}
+
+/// The held client of this name, as the first network sees it.
+pub(crate) fn held_client<'c>(config: &'c Config, client: &str) -> Option<&'c HeldClient> {
+    config
+        .chains
+        .first()
+        .and_then(|c| c.clients.iter().find(|h| h.name == client))
 }
 
 /// The registrations that belong to a client (`REQ-CL-1`).
@@ -241,16 +302,12 @@ pub fn list_deposits(
     client: &str,
     query: ListQuery,
 ) -> anyhow::Result<ClientDepositsPage> {
-    let Some(held) = config
-        .chains
-        .first()
-        .and_then(|c| c.clients.iter().find(|h| h.name == client))
-    else {
+    let Some(held) = held_client(config, client) else {
         anyhow::bail!("unknown client {client}");
     };
     let ids = client_registrations(held, &db.list_registration_urls()?);
-    let rows =
-        db.client_erc20_deposits(&ids, query.status.stored(), query.after, query.limit + 1)?;
+    let (statuses, released) = query.status.stored();
+    let rows = db.client_erc20_deposits(&ids, statuses, released, query.after, query.limit + 1)?;
     let more = rows.len() > query.limit as usize;
     let rows: Vec<ClientDepositRow> = rows.into_iter().take(query.limit as usize).collect();
     let next_cursor = if more {
@@ -259,7 +316,10 @@ pub fn list_deposits(
         None
     };
     Ok(ClientDepositsPage {
-        deposits: rows.into_iter().map(|r| listed(r, config)).collect(),
+        deposits: rows
+            .into_iter()
+            .map(|r| listed(db, r, config))
+            .collect::<anyhow::Result<_>>()?,
         next_cursor,
     })
 }

@@ -1119,7 +1119,7 @@ fn assert_held_client_list(db: &Db) {
     }
     let ids = vec!["held-1".to_string()];
     let all = db
-        .client_erc20_deposits(&ids, &["detected"], 0, 10)
+        .client_erc20_deposits(&ids, &["detected"], None, 0, 10)
         .unwrap();
     assert_eq!(
         all.iter().map(|r| r.tx_hash.as_str()).collect::<Vec<_>>(),
@@ -1131,12 +1131,12 @@ fn assert_held_client_list(db: &Db) {
     assert_eq!(all[0].token_decimals, Some(6));
     assert_eq!(all[0].address, "0xheld1");
     let page = db
-        .client_erc20_deposits(&ids, &["detected"], all[0].seq, 1)
+        .client_erc20_deposits(&ids, &["detected"], None, all[0].seq, 1)
         .unwrap();
     assert_eq!(page.len(), 1);
     assert_eq!(page[0].tx_hash, "0xh2");
     assert!(db
-        .client_erc20_deposits(&ids, &["swept"], 0, 10)
+        .client_erc20_deposits(&ids, &["swept"], None, 0, 10)
         .unwrap()
         .is_empty());
     assert!(db.list_registration_urls().unwrap().contains(&(
