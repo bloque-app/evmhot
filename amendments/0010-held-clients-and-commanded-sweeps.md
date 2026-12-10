@@ -119,6 +119,8 @@ nonce.
   first, in the order they were recorded. `status` defaults to `held`; `limit` defaults to 100 and is at most 500;
   `cursor` is the `next_cursor` of the previous page, opaque to the client. `next_cursor` is `null` on the last
   page. An unknown `status`, a `limit` outside 1 to 500 or a malformed `cursor` is `400`.
+  A cursor pages one reading of the list. A deposit recorded while a client pages may take a place before its
+  cursor, so a client that polls MUST start each poll without a cursor.
 
 Each deposit:
 

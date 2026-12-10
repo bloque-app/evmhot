@@ -4482,8 +4482,8 @@ async fn req_cl_4_a_clients_deposit_is_held_whatever_its_tokens_target_says() {
 async fn req_cl_5_a_listed_senders_deposit_goes_to_review_and_a_lookalike_stays_held() {
     let fx = fixture();
     // The listed sender, and one with the same first and last four hex digits.
-    let listed = "0x584a000000000000000000000000000000002ca0";
-    let lookalike = "0x584a111111111111111111111111111111112ca0";
+    let listed = "0xabcd000000000000000000000000000000002ca0";
+    let lookalike = "0xabcd111111111111111111111111111111112ca0";
     fx.token_deposit("0xaaa", 1, "100", Some(listed));
     fx.token_deposit("0xbbb", 2, "200", Some(lookalike));
     // Mixed case is the same address.
@@ -4491,7 +4491,7 @@ async fn req_cl_5_a_listed_senders_deposit_goes_to_review_and_a_lookalike_stays_
         "0xccc",
         3,
         "300",
-        Some("0x584A000000000000000000000000000000002CA0"),
+        Some("0xABCD000000000000000000000000000000002CA0"),
     );
     let rpc = Rpc::start(600, vec![], vec![]).await;
     let held = fx.sweeper(&rpc, held_client(&[listed]));

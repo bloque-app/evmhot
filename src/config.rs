@@ -2268,7 +2268,7 @@ mod held_client_config_tests {
     use super::*;
 
     const TOKEN: &str = "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359";
-    const DEST: &str = "0x584a9e72ebc1cdba2f20233764eef08d528792ca";
+    const DEST: &str = "0xabcd5e72ebc1cdba2f20233764eef08d5287ef01";
 
     fn toml(clients: &str) -> String {
         format!(
@@ -2351,10 +2351,10 @@ hold_senders = ["{DEST}"]
     #[test]
     fn req_cl_3_addresses_must_be_whole_20_byte_values() {
         for bad in [
-            "0x584a…92ca",
-            "0x584a9e72ebc1cdba2f20233764eef08d528792c",
-            "584a9e72ebc1cdba2f20233764eef08d528792ca",
-            "0x584a9e72ebc1cdba2f20233764eef08d528792cag",
+            "0xabcd…ef01",
+            "0xabcd5e72ebc1cdba2f20233764eef08d5287ef0",
+            "abcd5e72ebc1cdba2f20233764eef08d5287ef01",
+            "0xabcd5e72ebc1cdba2f20233764eef08d5287ef01g",
         ] {
             let t = toml(
                 &client("").replace(&format!("[\"{DEST}\"]\n\n"), &format!("[\"{bad}\"]\n\n")),
@@ -2423,11 +2423,11 @@ hold_senders = ["{DEST}"]
             .held_client("https://client.example.invalid/evmhot/deposits")
             .unwrap();
         // Same first and last four hex digits.
-        let lookalike = "0x584a0000000000000000000000000000000092ca";
+        let lookalike = "0xabcd00000000000000000000000000000000ef01";
         assert!(c.holds_sender(Some(DEST)));
         assert!(c.holds_sender(Some(&DEST.to_uppercase().replace("0X", "0x"))));
         assert!(!c.holds_sender(Some(lookalike)));
-        assert!(!c.holds_sender(Some("0x584a")));
+        assert!(!c.holds_sender(Some("0xabcd")));
         assert!(!c.holds_sender(None));
         assert!(!c.allows_destination(TOKEN, &lookalike.parse().unwrap()));
         assert!(!c.allows_destination(

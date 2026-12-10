@@ -490,7 +490,8 @@ joined by `\n`. Amendment 0010 A4 gives the test vectors.
   time, without saying which.
 - `REQ-CL-7` The list MUST hold the client's token deposits on every network, in the order they were recorded, with
   `status` `held` (no release), `releasing`, `swept` or `review` (`needs_review` or `failed`, with `review_kind`). An
-  unknown `status`, a `limit` outside 1 to 500 or a malformed `cursor` is `400`.
+  unknown `status`, a `limit` outside 1 to 500 or a malformed `cursor` is `400`. A cursor pages one reading of the list: a deposit
+  recorded meanwhile may take a place before it, so a client that polls MUST start each poll without a cursor.
 
 - `REQ-API-1` A standalone evmhot MUST serve §9.1 under `/evm` with exactly those shapes, so that existing clients only
   change their base URL. It MAY also serve per-network forms of `block_number` that take a `chain`.
