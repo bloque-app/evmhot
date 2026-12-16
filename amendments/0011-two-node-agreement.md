@@ -2,7 +2,7 @@
 
 **Status:** proposal, not ruled, not built. `SPEC.md` is unchanged until it is ruled.
 **Target:** `SPEC.md` 0.2.15
-**Date:** 2026-12-16 (revised eight times the same day after review)
+**Date:** 2026-12-16 (revised nine times the same day after review)
 **Rulings applied:** R16 (`notes/RULINGS.md`): production runs on public RPC endpoints, and its safety comes from two
 independent nodes agreeing on one outcome. R16 has been the rule since 9 Nov. Only the sender check before a burn
 (`REQ-SW-17`) follows it today. This amendment says how the rest does (the queue's F-002b).
@@ -68,10 +68,10 @@ A **reader** is one operator, pinned for a whole unit of work: a range, a receip
   its receipts (A4). A pair is kept for as long as it agrees.
 - **Rotation.** The pairs of a network's operators are taken in one fixed order (for operators A, B, C: AB, BC, CA).
   After a disagreement the next attempt moves to the next pair at once. After 10 minutes of *not yet* it moves too,
-  but only for a *not yet* on a reader's side: a reader's head below the height the check needs, one reader's `null`,
-  or failed calls. A *not yet* that a rule gives (a read below A5's floor, a hold on a deposit with no block, a receipt
-  both readers place above the detection height, a transaction both readers agree they haven't seen) never moves a
-  pair. So no caller of `verify_transfer`, which is unauthenticated, can churn the pass pair by asking about a made-up
+  but only for a *not yet* on a reader's side. The test: one reader **alone** causes it. Its head alone is short of
+  what the check needs while the other's isn't, it alone answers `null`, or its calls alone fail. A *not yet* that
+  both readers give alike, or that a rule gives, never moves a pair: both heads short of a floor, a receipt both place
+  above the detection height, a transaction both agree they haven't seen, a hold on a deposit with no block. So no caller of `verify_transfer`, which is unauthenticated, can churn the pass pair by asking about a made-up
   hash.
 - **Bound.** One bad operator sits in `n − 1` of the pairs, for `n` operators. So on *not yet* it can hold a check for
   up to `n − 1` rotation steps, 10 minutes each: up to 20 minutes with three operators. On disagreement the steps are
@@ -186,17 +186,25 @@ before that column existed have a `NULL` block, and so do rows the SQLite import
 They can't raise the floor. Nothing else stands in for them: the cursor can move back (`POST /evm/block_number`, a
 replay, the gap scan's `--set-cursor`), so it is no bound. Instead:
 
-- Only a row with **no recorded sweep or burn** needs a block. A swept or burned row's sweep or burn block, which is
-  never `NULL`, is already above it in the floor.
+- A row **needs a block** only while its status is `detected`, `needs_review` or `failed` and it has no recorded
+  sweep and no accepted burn. Those are the rows A5's floor counts. A settled row (`swept`, whether by a sweep, by
+  `REQ-SW-3`, or before the `sweeps` table existed) never needs one, and is never touched by the backfill. A row that
+  needs a block keeps needing it if it goes back to `detected` (an operator's retry, or a CCTP release), so the hold
+  depends on that rule, not on the row's status at one moment.
 - A **backfill command**, which can be rerun, fills each such row's block number and block hash from a receipt both
   readers of one pair agree on (A4), found by the row's transaction hash. It runs before `agreement` turns on for a
   network, and again after every import.
-- A row the backfill can't fill, because both readers have no receipt for it (old receipts can be pruned), goes to
-  review with the alert `deposit_block_unknown`, naming the row. An operator resolves it by hand.
+- When neither reader has the receipt (the hash-to-block index can be pruned), the row keeps its status, and the
+  alert `deposit_block_unknown` names it. A `detected` row goes to review; a settled row is never sent there. The
+  **exit** is the same command, given a block for that named row by an operator: it fills the row only when both
+  readers return that row's log (transaction hash and log index) in that block, from `eth_getLogs` over that one
+  block. Pruned nodes usually still serve a block's logs.
 - While a row that needs a block has none, A5 and A6's shortfall check are **not yet** for that address and token,
-  and the alert `deposit_block_unknown` is raised for it, so the hold is never silent. Nothing settles on a balance
-  there, and no owed-mode sweep or burn goes ahead. Whole-balance sweeps use neither check, and still go ahead and
-  settle by receipt.
+  and the alert `deposit_block_unknown` is raised for it, so the hold is never silent. No `REQ-SW-3` zero counts
+  there, and no owed-mode sweep or burn goes ahead.
+- Whole-balance sweeps use neither check, and still go ahead. Their group then settles by its recorded sweeps on a
+  later zero balance (A5's second path, `finish_group`). The hold doesn't stop that, and needn't: `finish_group`
+  settles only rows that have a recorded sweep, never a row with no block and no sweep.
 
 Otherwise a reader with a head days too low, and an honest archive partner, could agree on a zero from before such a
 deposit for ten passes, and mark it swept with its funds still on the address.
@@ -252,7 +260,7 @@ deposit for ten passes, and mark it swept with its funds still on the address.
   balance too high hides a real shortfall. The sweep then pays this group's owed amount out of funds kept for deposits
   in review or failed, and the transfer succeeds on chain. Under `agreement`, a sweep in owed mode goes ahead only when
   both readers of the pass pair read a balance at or above what is owed, at the same block. That block is **A5's**:
-  the detection height of the pass, at or above the floor of the address and token, with no `NULL` row left on it.
+  the detection height of the pass, at or above the floor of the address and token, with no row on it that needs a block and has none (A5).
   Otherwise the check is **not yet**. The floor spans every group because what is owed does: every live group of the address and token, plus the
   deposits in review or failed (`REQ-SW-14`). Under `per_transfer`, each deposit is its own group. Take a sibling
   deposit swept or burned at block Y by one pair, and another pair reading at X < Y. The balance at X still holds the
@@ -338,7 +346,8 @@ limit, is a check in the TEST canary (A9).
    - a native `verify_transfer` with one reader inflating `value`, a symbol mismatch from one reader, and one reader
      answering "not found" or a reverted status for a real transfer;
    - a token deposit with a `NULL` block and one reader's head days too low, before and after the backfill; a row
-     whose receipt neither reader has (A5);
+     whose receipt neither reader has, and the operator-given block that clears it; a settled row with a `NULL` block
+     and no `sweeps` row, which the backfill leaves alone (A5);
    - `verify_transfer` polled with a made-up hash: the pass pair doesn't move (A2);
    - a gap-scan `--apply` with one reader wrong, and a `--block` above the agreed height.
 2. Run the backfill on each network (A5) before turning `agreement` on there, and clear any `deposit_block_unknown`.
