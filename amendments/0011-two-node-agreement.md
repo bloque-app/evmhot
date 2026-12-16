@@ -2,7 +2,7 @@
 
 **Status:** proposal, not ruled, not built. `SPEC.md` is unchanged until it is ruled.
 **Target:** `SPEC.md` 0.2.15
-**Date:** 2026-12-16 (revised seven times the same day after review)
+**Date:** 2026-12-16 (revised eight times the same day after review)
 **Rulings applied:** R16 (`notes/RULINGS.md`): production runs on public RPC endpoints, and its safety comes from two
 independent nodes agreeing on one outcome. R16 has been the rule since 9 Nov. Only the sender check before a burn
 (`REQ-SW-17`) follows it today. This amendment says how the rest does (the queue's F-002b).
@@ -67,7 +67,12 @@ A **reader** is one operator, pinned for a whole unit of work: a range, a receip
   (A6). A disagreement in any of them moves the pass pair. Each open intent has its own **intent pair** for
   its receipts (A4). A pair is kept for as long as it agrees.
 - **Rotation.** The pairs of a network's operators are taken in one fixed order (for operators A, B, C: AB, BC, CA).
-  After a disagreement the next attempt moves to the next pair at once. After 10 minutes of *not yet* it moves too.
+  After a disagreement the next attempt moves to the next pair at once. After 10 minutes of *not yet* it moves too,
+  but only for a *not yet* on a reader's side: a reader's head below the height the check needs, one reader's `null`,
+  or failed calls. A *not yet* that a rule gives (a read below A5's floor, a hold on a deposit with no block, a receipt
+  both readers place above the detection height, a transaction both readers agree they haven't seen) never moves a
+  pair. So no caller of `verify_transfer`, which is unauthenticated, can churn the pass pair by asking about a made-up
+  hash.
 - **Bound.** One bad operator sits in `n − 1` of the pairs, for `n` operators. So on *not yet* it can hold a check for
   up to `n − 1` rotation steps, 10 minutes each: up to 20 minutes with three operators. On disagreement the steps are
   immediate.
@@ -175,14 +180,23 @@ Below the floor the check is **not yet**. So a zero from before a deposit can't 
 another group's sweep or burn can't either. Being recent, the block is also served by non-archive nodes; publicnode
 refuses archive state with a 403. A read that fails, or two reads that differ, count as no pass and settle nothing.
 
-**Deposits with no block.** Deposits stored before the block column existed have a `NULL` block, so they can't raise
-the floor. Nothing else stands in for them: the cursor can move back (`POST /evm/block_number`, a replay, the gap
-scan's `--set-cursor`), so it is no bound. Instead:
+**Token deposits with no block.** This is about `erc20_deposits` only: the block column was added there, and native
+deposits have none and need none, since no balance read settles them (`REQ-SW-3` is for tokens). Token deposits stored
+before that column existed have a `NULL` block, and so do rows the SQLite import writes today (`src/sqlite_import.rs`).
+They can't raise the floor. Nothing else stands in for them: the cursor can move back (`POST /evm/block_number`, a
+replay, the gap scan's `--set-cursor`), so it is no bound. Instead:
 
-- Before `agreement` turns on for a network, every `NULL` deposit row on it is backfilled: its block number and block
-  hash, from a receipt both readers of one pair agree on (A4).
-- While any `NULL` row remains on an address and token, A5 and A6's shortfall check are **not yet** for that address
-  and token. Its deposits wait; nothing settles or sweeps there on a floor that misses one of them.
+- Only a row with **no recorded sweep or burn** needs a block. A swept or burned row's sweep or burn block, which is
+  never `NULL`, is already above it in the floor.
+- A **backfill command**, which can be rerun, fills each such row's block number and block hash from a receipt both
+  readers of one pair agree on (A4), found by the row's transaction hash. It runs before `agreement` turns on for a
+  network, and again after every import.
+- A row the backfill can't fill, because both readers have no receipt for it (old receipts can be pruned), goes to
+  review with the alert `deposit_block_unknown`, naming the row. An operator resolves it by hand.
+- While a row that needs a block has none, A5 and A6's shortfall check are **not yet** for that address and token,
+  and the alert `deposit_block_unknown` is raised for it, so the hold is never silent. Nothing settles on a balance
+  there, and no owed-mode sweep or burn goes ahead. Whole-balance sweeps use neither check, and still go ahead and
+  settle by receipt.
 
 Otherwise a reader with a head days too low, and an honest archive partner, could agree on a zero from before such a
 deposit for ten passes, and mark it swept with its funds still on the address.
@@ -323,9 +337,11 @@ limit, is a check in the TEST canary (A9).
    - stored decimals that differ from the configuration;
    - a native `verify_transfer` with one reader inflating `value`, a symbol mismatch from one reader, and one reader
      answering "not found" or a reverted status for a real transfer;
-   - a deposit with a `NULL` block and one reader's head days too low, before and after the backfill (A5);
+   - a token deposit with a `NULL` block and one reader's head days too low, before and after the backfill; a row
+     whose receipt neither reader has (A5);
+   - `verify_transfer` polled with a made-up hash: the pass pair doesn't move (A2);
    - a gap-scan `--apply` with one reader wrong, and a `--block` above the agreed height.
-2. Backfill every `NULL` deposit block on each network (A5) before turning `agreement` on there.
+2. Run the backfill on each network (A5) before turning `agreement` on there, and clear any `deposit_block_unknown`.
    Turn it on in TEST with three named operators per network. Run a canary: one Polygon deposit and one Base deposit,
    each detected, swept and settled with agreement on. Record the request counts per operator.
 3. Turn it on in production through a normal release.
@@ -350,7 +366,7 @@ limit, is a check in the TEST canary (A9).
   reads must agree.
 - §9.1 `verify_transfer`: the third answer, `{status: "pending", message}` (A6).
 - `REQ-SW-17`: its two reads come from two operators under `agreement`.
-- `REQ-OB-4`: the alert kind `rpc_disagreement`.
+- `REQ-OB-4`: the alert kinds `rpc_disagreement` and `deposit_block_unknown`.
 - §12, "What this version does not protect": the single-reader allowance read and token symbol of A6, and two
   operators failing together.
 
