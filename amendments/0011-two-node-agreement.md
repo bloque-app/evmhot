@@ -2,7 +2,7 @@
 
 **Status:** proposal, not ruled, not built. `SPEC.md` is unchanged until it is ruled.
 **Target:** `SPEC.md` 0.2.15
-**Date:** 2026-12-16 (revised three times the same day after review)
+**Date:** 2026-12-16 (revised four times the same day after review)
 **Rulings applied:** R16 (`notes/RULINGS.md`): production runs on public RPC endpoints, and its safety comes from two
 independent nodes agreeing on one outcome. R16 has been the rule since 9 Nov. Only the sender check before a burn
 (`REQ-SW-17`) follows it today. This amendment says how the rest does (the queue's F-002b).
@@ -142,7 +142,8 @@ What changes is what may close or open them:
 - While a reader of the current pair returns a receipt for one of the intent's hashes, the intent can't get the "no
   receipt of ours" verdict, and a watch after review can't close. Only the current pair counts. A receipt that one
   operator claims, and that a later pair of two other operators both answer `null` for, no longer blocks it. So one
-  bad operator can delay the verdict by one rotation step, not for ever.
+  bad operator can delay the verdict by up to `n − 1` rotation steps (A2), 20 minutes with three operators, not for
+  ever.
 - The "no receipt of ours" verdict, which sends deposits to review and, for a relay intent, pauses the relayer, MUST
   have both readers of one pair answer `null` for **every** hash of the intent, and both agree that the nonce is used.
   Today `src/sweeper.rs` can reach it on one endpoint's `null` and another endpoint's nonce.
@@ -161,8 +162,15 @@ settle on a balance today:
 - A whole-balance target whose group has recorded parts. A zero `sweepable` settles the group by those parts
   (`finish_group`, `src/sweeper.rs`).
 
-The block is the detection height of that pass (A3). It MUST be at or above the group's newest deposit block and its
-newest recorded sweep, so a zero from before the deposit can't count. Being recent, it is also served by non-archive
+The block is the detection height of that pass (A3). It MUST be at or above the **floor** of the address and token:
+the newest block, over every group and every target of that address and token, of
+
+- any deposit, whether live, in review or failed;
+- any recorded sweep;
+- any accepted burn.
+
+Otherwise the check is **not yet**. So a zero from before a deposit can't count, and a balance from before another
+group's sweep or burn can't either. Being recent, it is also served by non-archive
 nodes; publicnode refuses archive state with a 403. A read that fails, or two reads that differ, count as no pass and
 settle nothing.
 
@@ -177,7 +185,10 @@ settle nothing.
     `blockHash` matches it. Whole blocks are not needed, because the scan stores no native deposits.
   - Its balance prefilter, which skips addresses that hold nothing, skips an address only when both readers read zero
     at `B`. One reader's zero would hide a deposit.
-- **Token decimals and symbol** are read once and cached for ever (`src/monitor.rs`). Today a failed read falls back to
+- **Token symbol and name** stay single-reader under `agreement`: read once, cached for ever (`src/monitor.rs`), with
+  `UNKNOWN` when the read fails. Both webhooks carry the symbol as `token_symbol`. It is display only: a consumer MUST
+  key money by `token_address` and `token_decimals`, never by the symbol. §12 lists it.
+- **Token decimals** are read once and cached for ever (`src/monitor.rs`). Today a failed read falls back to
   18 decimals. Both webhooks carry `token_decimals`, and a consumer that scales by it would credit the wrong amount.
   Under `agreement`, the configuration MUST give the decimals of every admitted token, as a map keyed by token
   address like `min_deposits`: `token_decimals = { "<address>" = <n> }`. A network with an admitted token that has no
@@ -198,23 +209,33 @@ settle nothing.
   balance too high hides a real shortfall. The sweep then pays this group's owed amount out of funds kept for deposits
   in review or failed, and the transfer succeeds on chain. Under `agreement`, a sweep in owed mode goes ahead only when
   both readers of the pass pair read a balance at or above what is owed, at the same block. That block is **A5's**:
-  the detection height of the pass, and at or above the group's newest deposit block and newest recorded sweep. Below
-  that floor the check is **not yet**. Otherwise a pair whose height is behind a sweep another pair settled would agree
-  on a stale balance that still holds the swept funds, while what is owed already leaves that sweep out. If the
+  the detection height of the pass, at or above the floor of the address and token. Below the floor the check is **not
+  yet**. The floor spans every group because what is owed does: every live group of the address and token, plus the
+  deposits in review or failed (`REQ-SW-14`). Under `per_transfer`, each deposit is its own group. Take a sibling
+  deposit swept or burned at block Y by one pair, and another pair reading at X < Y. The balance at X still holds the
+  sibling's funds, while what is owed already leaves them out. If the
   readers don't agree, the check is **not yet**, and no sweep is sent this pass. A shortfall both readers agree on goes
   to review as today.
   - The same rule and floor apply to the shortfall check before each burn (`src/sweeper_cctp.rs`). A `cctp_burn`
     target is `per_transfer` (`REQ-SW-6`), so it is always in owed mode.
 - **The allowance read before a burn** (`src/sweeper_cctp.rs`) still comes from one reader. A low reading costs an
   extra `approve`; after two accepted approvals that still read low, the deposit goes to review (`MAX_SHORT_APPROVALS`).
-  A high reading makes the burn revert. A reverted burn records a failure and is retried. Either way the cost is
-  liveness and gas, not money, and the alerts of `REQ-OB-4` show it.
+  A high reading makes the burn revert. A reverted burn records a failure and is retried, up to `MAX_SWEEP_RETRIES`;
+  after that the deposit is failed (`src/sweeper.rs`). So a reader that keeps reading high ends in failed, not in
+  endless retries. Either way the cost is liveness and gas, not money, and the alerts of `REQ-OB-4` show it.
 - **The pre-burn configuration reads** of `REQ-SW-16` (both `localDomain`s, the minter, the burn limit, the local token
   and the minimum fee) decide whether a burn is sent to the right place. Under `agreement` both readers MUST return the
   same values. A difference is a `cctp_config` stop, as a mismatch is today.
 - **The mint lookup** of `REQ-SW-18` (`usedNonces` and the `MessageReceived` search) decides that a mint passed. It is
   under A4: two readers, the same logs. The attestation API is one source by design; the mint it attests is checked by
   receipt. `expirationBlock` only steers whether to relay or re-attest. A wrong value costs a relay that reverts.
+  - The search's top block is the destination's agreed detection height (A3), not one head minus the offset, as in
+    `destination_detection_height` (`src/sweeper_mint.rs`) today.
+  - Its progress mark (`next_from`) moves only over a range for which both readers returned the same logs. Otherwise
+    one high head would let the mark pass blocks not yet produced, where both readers answer empty. The mint would then
+    be missed until a restart, with only `cctp_unminted` to show it.
+- **The re-attest decision** (`src/sweeper_attest.rs`) compares `expirationBlock` with the destination's head. It only
+  steers, but it uses the destination's agreed height too, so that every head in evmhot follows one rule (A3).
 
 These reads only steer evmhot's next action, and need no agreement:
 - gas estimates and fee data;
@@ -223,7 +244,8 @@ These reads only steer evmhot's next action, and need no agreement:
 - `expirationBlock` (above);
 - `eth_sendRawTransaction`: the same signed bytes are safe to send to any endpoint.
 
-The head is **not** among them: it sets the detection height, the finality checks and the window block counts (A3).
+The head is **not** among them: it sets the detection height, the finality checks, the window block counts and the
+mint search (A3). Every head evmhot reads, on either network, follows A3's rule, the re-attest decision's included.
 
 ## A7: the alert (`REQ-AG-7`)
 
@@ -263,9 +285,9 @@ limit, is a check in the TEST canary (A9).
    - one operator down with two operators configured, and with three;
    - a receipt seen by one reader only;
    - a zero balance seen by one reader only, and a balance too high seen by one reader before an owed-mode sweep and
-     before a burn;
+     before a burn, and a sibling deposit's sweep above the other pair's height (the floor spans every group);
    - a pass pair whose height is below a recorded sweep (the floor);
-   - a destination head too high on one reader before a burn;
+   - a destination head too high on one reader before a burn, and during the mint search;
    - a landed receipt withheld by one reader before an operator's retry;
    - one reader's head too high, against the cursor and a window's block count;
    - stored decimals that differ from the configuration;
@@ -292,11 +314,11 @@ limit, is a check in the TEST canary (A9).
   no-receipt verdict, the retry gate and the window block counts, not only burns.
 - `REQ-SW-16`: "at least two RPC endpoints" becomes "at least two operators" under `agreement`, and the pre-burn
   reads must agree.
-- §9.1 `verify_transfer`: the third answer, *not yet* (A6).
+- §9.1 `verify_transfer`: the third answer, `{status: "pending", message}` (A6).
 - `REQ-SW-17`: its two reads come from two operators under `agreement`.
 - `REQ-OB-4`: the alert kind `rpc_disagreement`.
-- §12, "What this version does not protect": the single-reader allowance read of A6, and two operators failing
-  together.
+- §12, "What this version does not protect": the single-reader allowance read and token symbol of A6, and two
+  operators failing together.
 
 ## Open questions for the owner, each with the default that applies if unanswered
 
