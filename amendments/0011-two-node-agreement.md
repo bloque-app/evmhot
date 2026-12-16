@@ -2,7 +2,7 @@
 
 **Status:** proposal, not ruled, not built. `SPEC.md` is unchanged until it is ruled.
 **Target:** `SPEC.md` 0.2.15
-**Date:** 2026-12-16 (revised four times the same day after review)
+**Date:** 2026-12-16 (revised five times the same day after review)
 **Rulings applied:** R16 (`notes/RULINGS.md`): production runs on public RPC endpoints, and its safety comes from two
 independent nodes agreeing on one outcome. R16 has been the rule since 9 Nov. Only the sender check before a burn
 (`REQ-SW-17`) follows it today. This amendment says how the rest does (the queue's F-002b).
@@ -169,6 +169,9 @@ the newest block, over every group and every target of that address and token, o
 - any recorded sweep;
 - any accepted burn.
 
+A row with no block (deposits stored before the block column existed, which leaves it `NULL`) adds nothing to the
+floor.
+
 Otherwise the check is **not yet**. So a zero from before a deposit can't count, and a balance from before another
 group's sweep or burn can't either. Being recent, it is also served by non-archive
 nodes; publicnode refuses archive state with a 403. A read that fails, or two reads that differ, count as no pass and
@@ -187,7 +190,8 @@ settle nothing.
     at `B`. One reader's zero would hide a deposit.
 - **Token symbol and name** stay single-reader under `agreement`: read once, cached for ever (`src/monitor.rs`), with
   `UNKNOWN` when the read fails. Both webhooks carry the symbol as `token_symbol`. It is display only: a consumer MUST
-  key money by `token_address` and `token_decimals`, never by the symbol. §12 lists it.
+  key money by `token_address` and `token_decimals`, never by the symbol. §12 lists it. The one place a symbol can
+  refuse something, `verify_transfer`'s symbol check, needs two readers (below).
 - **Token decimals** are read once and cached for ever (`src/monitor.rs`). Today a failed read falls back to
   18 decimals. Both webhooks carry `token_decimals`, and a consumer that scales by it would credit the wrong amount.
   Under `agreement`, the configuration MUST give the decimals of every admitted token, as a map keyed by token
@@ -200,9 +204,16 @@ settle nothing.
     at startup. A mismatch halts that network's cursor (one cursor per network, so the whole network waits) and its
     sweeps of that token, and raises `rpc_disagreement`. No deposit is dropped, since admission stays by address
     (`REQ-DT-2`).
-- **`/evm/verify_transfer`** answers callers that may credit on it. Under `agreement`, a success needs two readers
-  that agree on the transaction's receipt and log, as in A4. That includes A4's wait for the receipt's block to be at
-  or below the detection height. Otherwise it answers `200 {status: "pending", message}`. That is a third shape, beside
+- **`/evm/verify_transfer`** answers callers that may credit on it. Under `agreement`, a success needs both readers of
+  one pair to agree, as in A4, on:
+  - the transaction's receipt (block hash, status, and the whole log for a token transfer);
+  - for a native transfer, the transaction itself (`from`, `to` and `value` from `eth_getTransactionByHash`) at the
+    agreed block hash. A native success rests on `to` and `value`, which no receipt or log carries.
+
+  The receipt's block must be at or below the detection height (A4's wait). A missing receipt is **not yet**, for
+  native transfers too; today a native check can succeed with no receipt (`src/lib.rs`). The token symbol check, when
+  the caller sends `token_symbol`, needs both readers too: a mismatch only one reader reports is **not yet**, never an
+  error. In every **not yet** case it answers `200 {status: "pending", message}`. That is a third shape, beside
   today's `{status: "success", …}` and `{status: "error", …}` (§9.1): a contract change. Callers must handle it by
   asking again later, never by crediting or refusing.
 - **The shortfall check** (`balance_shortfall`, `src/sweeper.rs`) is not liveness only. A reader that reads the
@@ -235,7 +246,8 @@ settle nothing.
     one high head would let the mark pass blocks not yet produced, where both readers answer empty. The mint would then
     be missed until a restart, with only `cctp_unminted` to show it.
 - **The re-attest decision** (`src/sweeper_attest.rs`) compares `expirationBlock` with the destination's head. It only
-  steers, but it uses the destination's agreed height too, so that every head in evmhot follows one rule (A3).
+  steers, but it uses `min(head₁, head₂)` on the destination, as for the burn's destination head (A3), so that every
+  head in evmhot follows one rule. The offset is not taken off; `REATTEST_MARGIN_BLOCKS` still applies.
 
 These reads only steer evmhot's next action, and need no agreement:
 - gas estimates and fee data;
@@ -291,6 +303,7 @@ limit, is a check in the TEST canary (A9).
    - a landed receipt withheld by one reader before an operator's retry;
    - one reader's head too high, against the cursor and a window's block count;
    - stored decimals that differ from the configuration;
+   - a native `verify_transfer` with one reader inflating `value`, and a symbol mismatch from one reader;
    - a gap-scan `--apply` with one reader wrong, and a `--block` above the agreed height.
 2. Turn it on in TEST with three named operators per network. Run a canary: one Polygon deposit and one Base deposit,
    each detected, swept and settled with agreement on. Record the request counts per operator.
