@@ -2,7 +2,7 @@
 
 **Status:** proposal, not ruled, not built. `SPEC.md` is unchanged until it is ruled.
 **Target:** `SPEC.md` 0.2.15
-**Date:** 2026-12-16 (revised ten times the same day after review)
+**Date:** 2026-12-16 (revised eleven times the same day after review)
 **Rulings applied:** R16 (`notes/RULINGS.md`): production runs on public RPC endpoints, and its safety comes from two
 independent nodes agreeing on one outcome. R16 has been the rule since 9 Nov. Only the sender check before a burn
 (`REQ-SW-17`) follows it today. This amendment says how the rest does (the queue's F-002b).
@@ -73,6 +73,15 @@ A **reader** is one operator, pinned for a whole unit of work: a range, a receip
     a receipt's block, a floor). The *not yet* is that reader's when its value is short and the other's isn't. This is
     how the monitor leaves a pair whose one head is stuck low: the detection height (the minimum) holds the cursor
     back, while the other reader's head alone would let it move.
+  - **A head that trails.** A reader can trail the tip and keep moving, so it is never short of the next range for
+    long, and the cursor keeps moving behind it. So heads are also compared with each other. When one reader's head
+    holds the detection height, note `T`, the other reader's head minus the offset. If 10 minutes later the low
+    reader's head minus the offset is still below `T`, it trails by more than 10 minutes: that is its *not yet*. The
+    pair moves, and `rpc_disagreement` is raised (A7). An honest pair's heads differ by a block or two and catch up
+    within seconds, so this never fires on them.
+  - **Whose heads.** Every head test is on the **pass pair**, since the detection height comes from it (A3). That
+    includes a receipt waiting on the detection height: a short head there moves the pass pair, not the intent
+    pair. An intent pair moves on its own readers' answers only (a `null`, failed calls, a disagreement).
   - **Answers.** It alone answers `null`, or its calls alone fail.
 
   A *not yet* that both readers give alike, or that a rule gives, never moves a pair: both heads short of what the
@@ -315,7 +324,9 @@ any reason**: not yet, disagreement, or failed reads. It repeats hourly while th
 - the operators of the last pair;
 - what failed: the head, the logs, the blocks, or the calls themselves.
 
-It is raised the same way, per intent, when a receipt check of A4 has gone 10 minutes without two readers agreeing.
+It is raised the same way, per intent, when a receipt check of A4 has gone 10 minutes without two readers agreeing,
+and per network when a reader of the pass pair trails by more than 10 minutes while the cursor still moves (A2, "A
+head that trails").
 Detection never falls back to one reader. This alert works without `REQ-OB-1`'s lag metric, which is still not built.
 
 ## A8: cost
@@ -355,7 +366,8 @@ limit, is a check in the TEST canary (A9).
    - a token deposit with a `NULL` block and one reader's head days too low, before and after the backfill; a row
      whose receipt neither reader has, and the operator-given block that clears it; a settled row with a `NULL` block
      and no `sweeps` row, which the backfill leaves alone (A5);
-   - `verify_transfer` polled with a made-up hash: the pass pair doesn't move; one reader's head stuck low: it does (A2);
+   - `verify_transfer` polled with a made-up hash: the pass pair doesn't move; one reader's head stuck low, and one
+     trailing but moving: it does, and `rpc_disagreement` is raised (A2);
    - a gap-scan `--apply` with one reader wrong, and a `--block` above the agreed height.
 2. Run the backfill on each network (A5) before turning `agreement` on there, and clear any `deposit_block_unknown`.
    Turn it on in TEST with three named operators per network. Run a canary: one Polygon deposit and one Base deposit,
