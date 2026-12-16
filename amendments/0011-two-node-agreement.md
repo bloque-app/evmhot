@@ -1,117 +1,227 @@
-# Amendment 0011: two independent nodes agree before evmhot records money
+# Amendment 0011: two independent operators agree before evmhot records money
 
 **Status:** proposal, not ruled, not built. `SPEC.md` is unchanged until it is ruled.
 **Target:** `SPEC.md` 0.2.15
-**Date:** 2026-12-16
+**Date:** 2026-12-16 (revised the same day after review)
 **Rulings applied:** R16 (`notes/RULINGS.md`): production runs on public RPC endpoints, and its safety comes from two
 independent nodes agreeing on one outcome. R16 has been the rule since 9 Nov. Only the sender check before a burn
 (`REQ-SW-17`) follows it today. This amendment says how the rest does (the queue's F-002b).
-**Rationale in one line:** a single endpoint that lags, forks or lies can make evmhot record a deposit that never
-happened, miss one that did, or mark a sweep settled that wasn't. A second endpoint run by someone else makes each of
+**Rationale in one line:** one endpoint that lags, sits on another fork or answers wrongly can make evmhot record a
+deposit that never happened, miss one that did, or settle a sweep that didn't mine. A second operator makes each of
 those need two failures at once.
 
-## What a single endpoint can get wrong today
+## Threat model
 
-The pool (amendment 0006) moves to another endpoint only when a call **fails**. An endpoint that answers wrongly is
-believed:
+The faults in scope are, for one operator at a time:
 
-- **A lagging endpoint** answers empty logs for blocks it hasn't indexed. `REQ-DT-11` says so: "the offset floor makes
-  that unlikely". When it happens, the cursor passes the block and the deposit is never detected.
-- **An endpoint on another fork**, or one that is simply wrong, can return a `Transfer` that is not on the canonical
-  chain. evmhot records it, notifies a deposit and tries to sweep money that isn't there.
-- **A receipt** from such an endpoint can settle a sweep (`REQ-SW-5`) or a burn that never mined.
-- **A balance read of zero** settles a deposit with no sweep after 10 passes (`REQ-SW-3`). A wrong zero marks real
-  funds swept.
+- **lag:** blocks not yet indexed, answered as empty logs or `null`;
+- **another fork**;
+- **a wrong answer**, by bug or on purpose, including invented or withheld logs, receipts, balances and headers.
 
-Each of these records money. Everything else evmhot reads only steers what it does next.
+Two operators that fail the same way at the same time are out of scope. So is an operator that proxies another
+configured operator's nodes; A1 is how the configuration avoids that.
 
-## A1: independent endpoints
+Under this amendment, no money is recorded on one operator's word. Each of these needs two operators to agree:
 
-A `[[chains]]` table MAY set `agreement = true`. When it does:
+- a deposit stored;
+- a deposit settled;
+- a cursor moved;
+- a webhook sent;
+- a `verify_transfer` success.
 
-- The pool MUST hold endpoints from at least two **independent operators**. Two URLs are from the same operator when
-  their hosts share a registrable domain (the public suffix plus one label: `polygon-bor-rpc.publicnode.com` and
-  `base-rpc.publicnode.com` are both `publicnode.com`). A config with fewer than two operators is refused at load.
-- Every URL in the pool MAY instead carry an explicit operator (`rpc_operators = { "<url>" = "<name>" }`). This covers
-  one operator that serves several domains, or a self-hosted node behind a shared domain. An explicit operator wins
-  over the domain rule.
-- `agreement` is a known key (`REQ-CF-1`). Its default is `false`, so a development setup with one local node keeps
-  working. The test and production templates set it to `true` on every network.
+One operator can still slow evmhot down: it can stop detection on a network or send deposits to review. Each of those
+raises an alert (A7).
 
-## A2: detection agrees on each range
+## A1: operators (`REQ-AG-1`)
 
-For each range `[a, b]` the monitor processes (`REQ-DT-5`; a single block is the range `[a, a]`):
+A `[[chains]]` table MAY set `agreement = true`. Its default is `false`, so a development setup with one local node keeps
+working. `agreement` is a known key (`REQ-CF-1`).
 
-1. The monitor reads the range as today, from whichever endpoint the pool picks: the **first reader**.
-2. It then asks an endpoint from **another operator**, the **second reader**, for the same `eth_getLogs` filter
-   (`REQ-DT-2`) over `[a, b]` and for block `b`'s header.
-3. The range **agrees** when both readers give the same hash for block `b`, and when they return the same set of
-   admitted `Transfer` logs to deposit addresses. Logs are compared by identity (`REQ-DT-2`) together with block hash,
-   sender and amount.
-4. For **native deposits**, the first reader fetches every block of the range in full, as today. The monitor checks
-   that each block's `parentHash` is the previous block's hash. With that chain unbroken and block `b`'s hash agreed,
-   both readers hold the same transactions in `[a, b]`, so native deposits need no second full fetch.
-5. Only a range that agrees is stored, and only then does the cursor move (`REQ-DT-1`).
+With `agreement = true`, each endpoint of the pool has an operator:
 
-If the range does not agree:
+- Any endpoint MAY carry an explicit operator: `rpc_operators = { "<host>" = "<name>" }`, keyed by host (never by full
+  URL, which can carry an API key).
+- An endpoint with no explicit operator takes its host's registrable domain: the public suffix plus one label, so
+  `polygon-bor-rpc.publicnode.com` and `base-rpc.publicnode.com` are both `publicnode.com`.
+- An IP address or `localhost` has no registrable domain. It MUST carry an explicit operator, or the configuration is
+  refused at load.
+- A network with fewer than **two** operators is refused at load.
+- The test and production templates MUST name every operator explicitly, and MUST list at least **three** per
+  network. Two different domains can sit on one backend, because aggregators proxy other providers' nodes. That is
+  why the templates name operators rather than trust the domain rule. Two is the least for correctness. With exactly
+  two operators, one bad operator stops detection on that network (A2), which is worse liveness than today. A third
+  operator keeps detection going.
 
-- **Lag:** the second reader's head is below `b`, or it answers `null` for block `b`. That is *not yet*, not a
-  disagreement. The pass ends there and the range is read again next pass.
-- **Disagreement:** a different hash for `b`, or a different set of logs. Nothing is stored and the cursor stays. The
-  next pass uses another pair if the pool has one.
-- **Alert:** if a network's cursor has not moved for 10 minutes because of lag or disagreement, evmhot raises
-  `rpc_disagreement`. The alert names the network, the range, the two operators and which of the two checks failed. It
-  repeats hourly while the cursor stays stuck. Detection on that network stays stopped. It never falls back to one
-  endpoint.
+## A2: readers (`REQ-AG-2`)
 
-Cost: one extra `eth_getLogs` and one extra header read per range. Natives cost nothing extra. At the 500-block
-catch-up chunk this roughly doubles log queries and adds 1 call in 500 for headers. At the head, one block at a time,
-it adds two calls per block.
+A **reader** is one operator, pinned for a whole unit of work: a range, a receipt check or a balance check.
 
-## A3: settlement agrees on each receipt
+- A reader's calls go only to that operator's endpoints. It fails over among them by amendment 0006's rules, and
+  never to another operator. This needs a per-operator call path in the pool. Today's pool (`src/rpc_pool.rs`) gives
+  each call to the next endpoint in turn and fails it over to any endpoint.
+- Every check below uses two readers with different operators.
+- The pool picks the pair in rotation over its operators. After a disagreement, or after 10 minutes of *not yet*,
+  the next attempt replaces **both** readers with the next pair in rotation. With three or more operators, it keeps
+  trying pairs until one agrees, so one bad operator can't hold detection for long.
 
-Before evmhot acts on any receipt (a sweep, an approval, a burn, a relay or a mint lookup), two endpoints from
-different operators MUST return it with:
+## A3: detection agrees on each range (`REQ-AG-3`)
 
-- the same block hash and status;
-- the same logs evmhot reads from it.
+The **detection height** of a network becomes `min(head₁, head₂) − offset`. Each head is read by its own reader in
+the same attempt. Every rule that compares against the detection height uses this one:
 
-This covers `REQ-SW-5`, `REQ-SW-13`, `REQ-SW-16` and `REQ-SW-18`. A receipt seen by only one endpoint, or seen
-differently by two, is not acted on that pass, and the intent stays open. Missing agreement does not count toward the
-review windows of `REQ-SW-13`: those windows measure the chain, not the endpoints. If the same intent goes 10 minutes
-with a receipt that doesn't agree, evmhot raises `rpc_disagreement` (hourly).
+- the cursor (`REQ-DT-1`);
+- the offset (`REQ-DT-7`);
+- the receipt and finality checks of `REQ-SW-16` and `REQ-SW-18`.
 
-## A4: a zero balance agrees
+A first reader that reports a head too high can't push a range toward the tip.
 
-`REQ-SW-3` counts a pass toward its 10 only when two endpoints from different operators both read a zero balance at
-the same block (`eth_call` at a block number both readers have). A read that fails, or two reads that disagree, count
-as no pass.
+For each range `[a, b]` the monitor processes (`REQ-DT-5`; a single block is `[a, a]`), both readers read the range
+in full, each on its own:
 
-## A5: what needs no agreement
+- **Token logs.** Each reader asks for the `Transfer` filter of `REQ-DT-2` over `[a, b]`. Each splits the range by its
+  own operator's limits (`REQ-DT-11`'s bisection, per reader: "once every endpoint *of that reader* has refused it").
+  Each reader's logs are its union over its splits.
+- **Comparison.** The two sets are compared log by log: `address`, `topics`, `data`, `blockHash`, `blockNumber`,
+  `transactionHash` and `logIndex` must all match. A log with `removed = true`, or missing any of those fields, makes
+  the range disagree. A missing `logIndex` is never read as 0, as `src/monitor.rs` does today. Each log's `blockHash`
+  MUST equal the agreed hash at its height (see below). Both sets are filtered against **one** snapshot of the
+  registrations, taken before either read.
+- **Native deposits.** Each reader fetches every block of `[a, b]` in full. The two readers MUST return:
+  - the same hash for every block;
+  - the same `parentHash` links;
+  - the same list of transaction hashes per block, with the same `from`, `to` and `value` for every transaction to a
+    deposit address.
 
-These reads only steer evmhot's next action. A wrong answer costs a retry or a refused transaction, not a wrong
-record:
+  Fetching both in full doubles the native cost, but it is the only way that holds against a reader that answers
+  wrongly. The hash fields are what the endpoint says. evmhot doesn't recompute them, so a reader could send true
+  hashes with false transactions. Recomputing headers and `transactionsRoot` locally would end the second fetch. That
+  needs the Bor and OP-stack transaction types, including `0x7e`, so it's deferred (open question 4).
+- **Agreement.** A range agrees only when all of the above match. Only then are its deposits stored, its webhooks
+  queued and the cursor moved (`REQ-DT-1`).
 
-- gas estimates, fee data and nonce reads;
-- the faucet's balances and its top-ups;
-- the head used to pace passes;
-- `eth_sendRawTransaction`. The same signed bytes are safe to send to any endpoint.
+When the range doesn't agree:
 
-The sender check of `REQ-SW-17` already reads two endpoints. Under `agreement` it uses two operators. Circle's
-attestation API is one source by design (`REQ-SW-18`), and the mint it attests is checked by receipt under A3.
+- **Not yet:** a reader's head is below `b`, it answers `null` for a block in the range, or its calls fail
+  (429s, timeouts, every endpoint of that operator cooled). Nothing is stored. The pass ends, and the range is read
+  again next pass.
+- **Disagreement:** any field above differs. Nothing is stored, and the pair is replaced (A2).
 
-## A6: rollout
+## A4: settlement agrees on each receipt (`REQ-AG-4`)
 
-1. Build behind `agreement = false`. Then turn it on in TEST with at least two operators per network, and run a
-   canary: one Polygon deposit and one Base deposit, each detected, swept and settled with agreement on.
-2. Turn it on in production after the TEST canary, through a normal release.
-3. Each network's pool lists its operators in the startup log, beside the client routing line.
+Before evmhot acts on a receipt (a sweep, an approval, a burn, a relay or a mint lookup), two readers MUST return it
+with the same block hash, status and logs (the whole log, as in A3). This covers `REQ-SW-5`, `REQ-SW-13`,
+`REQ-SW-16` and `REQ-SW-18`. The receipt's block MUST be at or below the detection height.
+
+The windows of `REQ-SW-13` and amendment 0009 keep counting chain blocks and chain seconds whatever the endpoints say.
+What changes is what may close or open them:
+
+- A receipt that only one reader returns is not acted on. While any reader returns a receipt for one of the intent's
+  hashes, the intent can't get the "no receipt of ours" verdict, and a watch after review can't close.
+- The "no receipt of ours" verdict, which sends deposits to review and, for a relay intent, pauses the relayer, MUST
+  have two readers each answer `null` for **every** hash of the intent, and both agree that the nonce is used. Today
+  `src/sweeper.rs` can reach it on one endpoint's `null` and another endpoint's nonce.
+- The block timestamps that measure a window's seconds come from the agreed headers.
+
+## A5: balances that settle agree (`REQ-AG-5`)
+
+Every balance read that **settles** a deposit needs two readers that read the same value at the same block. Two paths
+settle on a balance today:
+
+- `REQ-SW-3`: a zero balance, ten passes, then swept with no sweep.
+- A whole-balance target whose group has recorded parts. A zero `sweepable` settles the group by those parts
+  (`finish_group`, `src/sweeper.rs`).
+
+The block is the detection height of that pass (A3). It MUST be at or above the group's newest deposit block and its
+newest recorded sweep, so a zero from before the deposit can't count. Being recent, it is also served by non-archive
+nodes; publicnode refuses archive state with a 403. A read that fails, or two reads that differ, count as no pass and
+settle nothing.
+
+## A6: everything else that records something (`REQ-AG-6`)
+
+- **The offline gap scan** (`evmhot-gapscan --apply`, `src/gapscan.rs`) stores deposits, queues webhooks and moves the
+  cursor. Under `agreement` it MUST read each range it stores by A3. Its balance prefilter, which skips addresses that
+  hold nothing, MUST skip an address only when two readers read zero at the scan's height; one reader's zero would hide
+  a deposit.
+- **Token decimals and symbol** are read once and cached for ever (`src/monitor.rs`). Today a failed read falls back to
+  18 decimals. Both webhooks carry `token_decimals`, and a consumer that scales by it would credit the wrong amount.
+  Under `agreement`, decimals come either from configuration (`decimals` on the token) or from two readers that agree
+  on the first read. There's no fallback: a token whose decimals aren't agreed isn't admitted until they are.
+- **`/evm/verify_transfer`** answers callers that may credit on it. Under `agreement`, a success needs two readers
+  that agree on the transaction's receipt and log, as in A4. Otherwise it answers that it can't verify yet, which is
+  not an error about the transfer.
+- **Review verdicts from one reader.** Each of these still comes from one reader, and can send deposits to review on
+  that reader's word:
+  - the balance behind `balance_shortfall` (`src/sweeper.rs`);
+  - the allowance read before a burn (`src/sweeper_cctp.rs`).
+
+  Review holds funds; it moves none. So the cost is liveness, not money, and the alerts of `REQ-OB-4` make it
+  visible. A later revision may put these under agreement too.
+
+These reads only steer evmhot's next action, and need no agreement: gas estimates and fee data, nonce reads for
+signing, the faucet's balances and top-ups, and `eth_sendRawTransaction`. The same signed bytes are safe to send to any
+endpoint. The head is **not** among them: it sets the detection height and the finality checks (A3).
+
+## A7: the alert (`REQ-AG-7`)
+
+With `agreement = true`, evmhot raises `rpc_disagreement` when a network's cursor has not moved for 10 minutes **for
+any reason**: not yet, disagreement, or failed reads. It repeats hourly while the cursor stays stuck. The alert names:
+
+- the network and the range;
+- the operators of the last pair;
+- what failed: the head, the logs, the blocks, or the calls themselves.
+
+It is raised the same way, per intent, when a receipt check of A4 has gone 10 minutes without two readers agreeing.
+Detection never falls back to one reader. This alert works without `REQ-OB-1`'s lag metric, which is still not built.
+
+## A8: cost
+
+All figures are per reader pair, on free public endpoints (publicnode: 1,200 requests a minute per caller IP):
+
+- **Token logs** double, at least. The smaller of the two readers' range caps decides how many splits there are, so
+  a reader capped at 50 blocks against a 500-block chunk costs ten calls where the other costs one.
+- **Native blocks** double: every block, fetched twice.
+- **Heads** add one call per reader per pass.
+- **Receipts** double, every pass, for every hash of every open intent, including the 5,000-block / 10,000 s watch after
+  review.
+- **Settling balance reads** (A5) double.
+
+The rotation over at least three operators per network spreads this load. Its measured cost, against each provider's
+limit, is a check in the TEST canary (A9).
+
+## A9: rollout
+
+1. Build behind `agreement = false`, with red tests:
+   - one reader inventing a log, withholding a log, and swapping the token;
+   - lag;
+   - one operator down with two operators configured, and with three;
+   - a receipt seen by one reader only;
+   - a zero balance seen by one reader only;
+   - a gap-scan `--apply` with one reader wrong.
+2. Turn it on in TEST with three named operators per network. Run a canary: one Polygon deposit and one Base deposit,
+   each detected, swept and settled with agreement on. Record the request counts per operator.
+3. Turn it on in production through a normal release.
+4. The startup log lists each network's operators, beside the client routing line.
+
+## SPEC edits once ruled
+
+- New §6.x "Agreement", with `REQ-AG-1` to `REQ-AG-7` as above.
+- `REQ-CF-1`: the known keys `agreement`, `rpc_operators` and a token's `decimals`.
+- `REQ-DT-11`: the sentence "the offset floor makes that unlikely, and F-002b's two-node agreement answers it" becomes
+  a reference to `REQ-AG-3`, and its bisection rule becomes per reader.
+- `REQ-DT-7`: the detection height under `agreement` (A3).
+- `REQ-SW-16`: "at least two RPC endpoints" becomes "at least two operators" under `agreement`.
+- `REQ-SW-17`: its two reads come from two operators under `agreement`.
+- `REQ-OB-4`: the alert kind `rpc_disagreement`.
+- §12, "What this version does not protect": the single-reader review verdicts of A6, and two operators failing
+  together.
 
 ## Open questions for the owner, each with the default that applies if unanswered
 
-1. **Independence by registrable domain, with an explicit operator as override** (A1). Default: yes. The alternative
-   is to require an explicit operator for every URL.
-2. **Stop detection on disagreement** (A2). Default: stop and alert, never fall back to one endpoint. The alternative
-   is to record the deposit flagged `unconfirmed` and hold its sweep. That alternative keeps deposits visible, but
-   gives a wrong endpoint a way to put entries in the store.
-3. **10 minutes before `rpc_disagreement`** (A2, A3). Default: 10 minutes, then hourly.
+1. **Operators named in the templates, at least three per network**, with the domain rule as the fallback elsewhere
+   (A1). Default: yes.
+2. **Stop detection on disagreement** (A3). Default: stop and alert, never fall back to one reader. The alternative is
+   to record the deposit flagged `unconfirmed` and hold its sweep. That keeps deposits visible, but lets a wrong
+   operator put entries in the store.
+3. **10 minutes before `rpc_disagreement`**, then hourly (A7). Default: yes.
+4. **Native deposits read twice in full** for now (A3), and local header and `transactionsRoot` verification later.
+   Default: yes. Native POL and ETH go to the faucet (`d-treasury`), so their value is small.
