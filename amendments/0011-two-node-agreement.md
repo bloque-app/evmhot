@@ -2,7 +2,7 @@
 
 **Status:** proposal, not ruled, not built. `SPEC.md` is unchanged until it is ruled.
 **Target:** `SPEC.md` 0.2.15
-**Date:** 2026-12-16 (revised the same day after review)
+**Date:** 2026-12-16 (revised twice the same day after review)
 **Rulings applied:** R16 (`notes/RULINGS.md`): production runs on public RPC endpoints, and its safety comes from two
 independent nodes agreeing on one outcome. R16 has been the rule since 9 Nov. Only the sender check before a burn
 (`REQ-SW-17`) follows it today. This amendment says how the rest does (the queue's F-002b).
@@ -39,8 +39,9 @@ working. `agreement` is a known key (`REQ-CF-1`).
 
 With `agreement = true`, each endpoint of the pool has an operator:
 
-- Any endpoint MAY carry an explicit operator: `rpc_operators = { "<host>" = "<name>" }`, keyed by host (never by full
-  URL, which can carry an API key).
+- Any endpoint MAY carry an explicit operator: `rpc_operators = { "<host:port>" = "<name>" }`. The key is the host and
+  port, without the userinfo part. It is never the full URL, which can carry an API key. With the port in the key, two
+  nodes on one IP or on `localhost` can be two operators, as in tests.
 - An endpoint with no explicit operator takes its host's registrable domain: the public suffix plus one label, so
   `polygon-bor-rpc.publicnode.com` and `base-rpc.publicnode.com` are both `publicnode.com`.
 - An IP address or `localhost` has no registrable domain. It MUST carry an explicit operator, or the configuration is
@@ -60,20 +61,28 @@ A **reader** is one operator, pinned for a whole unit of work: a range, a receip
   never to another operator. This needs a per-operator call path in the pool. Today's pool (`src/rpc_pool.rs`) gives
   each call to the next endpoint in turn and fails it over to any endpoint.
 - Every check below uses two readers with different operators.
-- The pool picks the pair in rotation over its operators. After a disagreement, or after 10 minutes of *not yet*,
-  the next attempt replaces **both** readers with the next pair in rotation. With three or more operators, it keeps
-  trying pairs until one agrees, so one bad operator can't hold detection for long.
+- The pool keeps one pair per network (and one per open intent, A4) for as long as it agrees.
+- After a disagreement, or after 10 minutes of *not yet*, the next attempt moves to the **next pair in rotation**
+  over the operators. With three operators that pair shares one operator with the last one; the rotation still reaches
+  every pair, including the one without a bad operator.
+- With three or more operators, a bad operator can hold detection at most one rotation step at a time.
 
 ## A3: detection agrees on each range (`REQ-AG-3`)
 
 The **detection height** of a network becomes `min(head₁, head₂) − offset`. Each head is read by its own reader in
-the same attempt. Every rule that compares against the detection height uses this one:
+the same attempt. Once `REQ-DT-8` (finalized or safe) is built, it becomes the minimum of both readers' finalized or
+safe block instead. The monitor and the sweeper each compute it this way from their own pair; the sweeper's
+`detection_height()` reads one head today (`src/sweeper.rs`). Every rule that compares against a head or the detection
+height uses this one:
 
 - the cursor (`REQ-DT-1`);
 - the offset (`REQ-DT-7`);
-- the receipt and finality checks of `REQ-SW-16` and `REQ-SW-18`.
+- the receipt and finality checks of `REQ-SW-5`, `REQ-SW-16` and `REQ-SW-18`;
+- the **block counts** of the `REQ-SW-13` windows and the watch after review (amendment 0009). The block at which a
+  nonce was first seen used, and the current block, are taken from the agreed height, never from one reader's head.
+  Otherwise one high head could end a window on blocks alone, once ten times its blocks have passed.
 
-A first reader that reports a head too high can't push a range toward the tip.
+A reader that reports a head too high can't push a range toward the tip, or end a window early.
 
 For each range `[a, b]` the monitor processes (`REQ-DT-5`; a single block is `[a, a]`), both readers read the range
 in full, each on its own:
@@ -115,11 +124,20 @@ with the same block hash, status and logs (the whole log, as in A3). This covers
 The windows of `REQ-SW-13` and amendment 0009 keep counting chain blocks and chain seconds whatever the endpoints say.
 What changes is what may close or open them:
 
-- A receipt that only one reader returns is not acted on. While any reader returns a receipt for one of the intent's
-  hashes, the intent can't get the "no receipt of ours" verdict, and a watch after review can't close.
+- A receipt that only one reader of the current pair returns is **not yet**, not a disagreement. It is not acted on,
+  and the check stays with that pair for up to 10 minutes. Then the pair moves on by A2's rotation, and `rpc_disagreement`
+  is raised (A7). Two readers returning different receipts for one hash is a disagreement, and the pair moves at once.
+- While a reader of the current pair returns a receipt for one of the intent's hashes, the intent can't get the "no
+  receipt of ours" verdict, and a watch after review can't close. Only the current pair counts. A receipt that one
+  operator claims, and that a later pair of two other operators both answer `null` for, no longer blocks it. So one
+  bad operator can delay the verdict by one rotation step, not for ever.
 - The "no receipt of ours" verdict, which sends deposits to review and, for a relay intent, pauses the relayer, MUST
-  have two readers each answer `null` for **every** hash of the intent, and both agree that the nonce is used. Today
-  `src/sweeper.rs` can reach it on one endpoint's `null` and another endpoint's nonce.
+  have both readers of one pair answer `null` for **every** hash of the intent, and both agree that the nonce is used.
+  Today `src/sweeper.rs` can reach it on one endpoint's `null` and another endpoint's nonce.
+- **The retry gate.** An operator's retry (`settle_landed_before_retry`, `src/sweeper.rs`) goes ahead only when nothing
+  landed. "Nothing landed" MUST likewise be both readers of one pair answering `null` for every hash. Otherwise one
+  reader withholding a landed receipt would let the retry sweep again, and on an owed-mode target it would pay from
+  other deposits' funds.
 - The block timestamps that measure a window's seconds come from the agreed headers.
 
 ## A5: balances that settle agree (`REQ-AG-5`)
@@ -139,27 +157,52 @@ settle nothing.
 ## A6: everything else that records something (`REQ-AG-6`)
 
 - **The offline gap scan** (`evmhot-gapscan --apply`, `src/gapscan.rs`) stores deposits, queues webhooks and moves the
-  cursor. Under `agreement` it MUST read each range it stores by A3. Its balance prefilter, which skips addresses that
-  hold nothing, MUST skip an address only when two readers read zero at the scan's height; one reader's zero would hide
-  a deposit.
+  cursor. It scans token logs only, filtered by holder, and never fetches whole blocks. Under `agreement`:
+  - Its top block `B` is at most the agreed detection height (`min(head₁, head₂) − offset`). A `--block` above that is
+    refused. Today `B` defaults to one reader's head minus the offset.
+  - Both readers run the same holder-filtered log queries, and their logs are compared whole, as in A3.
+  - For every block that holds a log it would store, both readers return the same header hash, and each log's
+    `blockHash` matches it. Whole blocks are not needed, because the scan stores no native deposits.
+  - Its balance prefilter, which skips addresses that hold nothing, skips an address only when both readers read zero
+    at `B`. One reader's zero would hide a deposit.
 - **Token decimals and symbol** are read once and cached for ever (`src/monitor.rs`). Today a failed read falls back to
   18 decimals. Both webhooks carry `token_decimals`, and a consumer that scales by it would credit the wrong amount.
   Under `agreement`, decimals come either from configuration (`decimals` on the token) or from two readers that agree
-  on the first read. There's no fallback: a token whose decimals aren't agreed isn't admitted until they are.
+  on the first read. There's no fallback. A range that holds a log of a token whose decimals aren't agreed yet is
+  **not yet**: the cursor doesn't pass it. Admission stays by address (`REQ-DT-2`), so no deposit is dropped.
+  - The sweeper has its own fallback to 18, for a symbol stored as `UNKNOWN`, which feeds `deposit_swept`. It uses the
+    agreed decimals instead.
+  - Decimals already stored from a single read before `agreement` was turned on are confirmed by two readers at
+    startup. A mismatch stops detection and sweeps of that token, and raises `rpc_disagreement`.
 - **`/evm/verify_transfer`** answers callers that may credit on it. Under `agreement`, a success needs two readers
-  that agree on the transaction's receipt and log, as in A4. Otherwise it answers that it can't verify yet, which is
-  not an error about the transfer.
-- **Review verdicts from one reader.** Each of these still comes from one reader, and can send deposits to review on
-  that reader's word:
-  - the balance behind `balance_shortfall` (`src/sweeper.rs`);
-  - the allowance read before a burn (`src/sweeper_cctp.rs`).
+  that agree on the transaction's receipt and log, as in A4. That includes A4's wait for the receipt's block to be at
+  or below the detection height. Otherwise it answers that it can't verify **yet**. That is a third answer, beside
+  today's success and `status: error` shapes (§9.1): a contract change that callers must handle by asking again later,
+  never by crediting or refusing.
+- **The shortfall check** (`balance_shortfall`, `src/sweeper.rs`) is not liveness only. A reader that reads the
+  balance too high hides a real shortfall. The sweep then pays this group's owed amount out of funds kept for deposits
+  in review or failed, and the transfer succeeds on chain. Under `agreement`, a sweep in owed mode goes ahead only when
+  both readers of one pair read a balance at or above what is owed, at the same block, which is the detection height
+  of the pass. Otherwise the shortfall check is **not yet**, and no sweep is sent this pass. A shortfall both readers
+  agree on goes to review as today.
+- **The allowance read before a burn** (`src/sweeper_cctp.rs`) still comes from one reader. A low reading costs an
+  extra `approve`. A high one makes the burn revert, and the burn's receipt, checked by A4, sends it to review. Either
+  way the cost is liveness, not money, and the alerts of `REQ-OB-4` show it.
+- **The pre-burn configuration reads** of `REQ-SW-16` (both `localDomain`s, the minter, the burn limit, the local token
+  and the minimum fee) decide whether a burn is sent to the right place. Under `agreement` both readers MUST return the
+  same values. A difference is a `cctp_config` stop, as a mismatch is today.
+- **The mint lookup** of `REQ-SW-18` (`usedNonces` and the `MessageReceived` search) decides that a mint passed. It is
+  under A4: two readers, the same logs. The attestation API is one source by design; the mint it attests is checked by
+  receipt. `expirationBlock` only steers whether to relay or re-attest. A wrong value costs a relay that reverts.
 
-  Review holds funds; it moves none. So the cost is liveness, not money, and the alerts of `REQ-OB-4` make it
-  visible. A later revision may put these under agreement too.
+These reads only steer evmhot's next action, and need no agreement:
+- gas estimates and fee data;
+- nonce reads for signing (a wrong nonce makes a transaction fail; the verdict that a nonce is *used* is under A4);
+- the faucet's balances and top-ups;
+- `expirationBlock` (above);
+- `eth_sendRawTransaction`: the same signed bytes are safe to send to any endpoint.
 
-These reads only steer evmhot's next action, and need no agreement: gas estimates and fee data, nonce reads for
-signing, the faucet's balances and top-ups, and `eth_sendRawTransaction`. The same signed bytes are safe to send to any
-endpoint. The head is **not** among them: it sets the detection height and the finality checks (A3).
+The head is **not** among them: it sets the detection height, the finality checks and the window block counts (A3).
 
 ## A7: the alert (`REQ-AG-7`)
 
@@ -177,8 +220,9 @@ Detection never falls back to one reader. This alert works without `REQ-OB-1`'s 
 
 All figures are per reader pair, on free public endpoints (publicnode: 1,200 requests a minute per caller IP):
 
-- **Token logs** double, at least. The smaller of the two readers' range caps decides how many splits there are, so
-  a reader capped at 50 blocks against a 500-block chunk costs ten calls where the other costs one.
+- **Token logs** double, at least. Each reader splits by its own cap, by halves (`REQ-DT-11`). A reader capped at 50
+  blocks against a 500-block chunk costs about 31 calls (15 refused, 16 served), where an uncapped one costs one.
+- **The gap scan** (A6) doubles its log queries, and adds one header read per reader for every block it stores from.
 - **Native blocks** double: every block, fetched twice.
 - **Heads** add one call per reader per pass.
 - **Receipts** double, every pass, for every hash of every open intent, including the 5,000-block / 10,000 s watch after
@@ -195,8 +239,11 @@ limit, is a check in the TEST canary (A9).
    - lag;
    - one operator down with two operators configured, and with three;
    - a receipt seen by one reader only;
-   - a zero balance seen by one reader only;
-   - a gap-scan `--apply` with one reader wrong.
+   - a zero balance seen by one reader only, and a balance too high seen by one reader before an owed-mode sweep;
+   - a landed receipt withheld by one reader before an operator's retry;
+   - one reader's head too high, against the cursor and a window's block count;
+   - decimals that don't agree;
+   - a gap-scan `--apply` with one reader wrong, and a `--block` above the agreed height.
 2. Turn it on in TEST with three named operators per network. Run a canary: one Polygon deposit and one Base deposit,
    each detected, swept and settled with agreement on. Record the request counts per operator.
 3. Turn it on in production through a normal release.
@@ -209,10 +256,16 @@ limit, is a check in the TEST canary (A9).
 - `REQ-DT-11`: the sentence "the offset floor makes that unlikely, and F-002b's two-node agreement answers it" becomes
   a reference to `REQ-AG-3`, and its bisection rule becomes per reader.
 - `REQ-DT-7`: the detection height under `agreement` (A3).
-- `REQ-SW-16`: "at least two RPC endpoints" becomes "at least two operators" under `agreement`.
+- `REQ-CF-2`: failover is per operator, inside a reader (A2).
+- `REQ-SW-3`: a pass counts only with two readers at the A5 block.
+- `REQ-SW-5` and `REQ-SW-13`: every receipt waits for the detection height and two readers (A4). That covers the
+  no-receipt verdict, the retry gate and the window block counts, not only burns.
+- `REQ-SW-16`: "at least two RPC endpoints" becomes "at least two operators" under `agreement`, and the pre-burn
+  reads must agree.
+- §9.1 `verify_transfer`: the third answer, *not yet* (A6).
 - `REQ-SW-17`: its two reads come from two operators under `agreement`.
 - `REQ-OB-4`: the alert kind `rpc_disagreement`.
-- §12, "What this version does not protect": the single-reader review verdicts of A6, and two operators failing
+- §12, "What this version does not protect": the single-reader allowance read of A6, and two operators failing
   together.
 
 ## Open questions for the owner, each with the default that applies if unanswered
@@ -224,4 +277,4 @@ limit, is a check in the TEST canary (A9).
    operator put entries in the store.
 3. **10 minutes before `rpc_disagreement`**, then hourly (A7). Default: yes.
 4. **Native deposits read twice in full** for now (A3), and local header and `transactionsRoot` verification later.
-   Default: yes. Native POL and ETH go to the faucet (`d-treasury`), so their value is small.
+   Default: yes. Reading twice is safe; local verification only lowers the cost.
