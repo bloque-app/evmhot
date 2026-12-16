@@ -1,6 +1,6 @@
 # evmhot — System Specification
 
-**Version:** 0.2.14 · **Status:** draft for review · **Owner:** @pandres95
+**Version:** 0.2.15 · **Status:** draft for review · **Owner:** @pandres95
 
 ## 0. How to read this document
 
@@ -16,6 +16,7 @@ yet are marked **(not built)**, and `PLAN.md` §4 names the feature that builds 
 | Version | Date | Change |
 |---|---|---|
 | 0.1.0 | 2026-11-09 | The service as it ran: registration, detection, sweeps, faucet, webhooks, store, API |
+| 0.2.15 | 2026-12-16 | Clarification of `REQ-CL-6`: evmhot's clock is the host's wall clock, never a chain's block time, so a client signs with wall-clock time; on a forked chain whose head is behind, a timestamp from a block is refused (as built) |
 | 0.2.14 | 2026-12-10 | Clarification of `REQ-CL-6`: the HMAC key is the secret's UTF-8 bytes, never hex-decoded (as built) |
 | 0.2.13 | 2026-12-10 | Amendment 0010 A6 built: `POST /evm/sweep` records a release, the sweeper sends a released deposit on its own to its destination, and the list shows `releasing` and each release |
 | 0.2.12 | 2026-12-10 | Amendment 0010: held clients (`[clients.<name>]`): a client's token deposits are held until it commands a sweep, a listed sender's deposit goes to review (`held_sender`), HMAC-signed client routes, the signed list of a client's deposits; the commanded sweep (`POST /evm/sweep`) **(not built)** |
@@ -493,7 +494,10 @@ decoded. Amendment 0010 A4 gives the test vectors.
 
 - `REQ-CL-6` A client route MUST answer `401` when a header is missing, the client is unknown or not the one in the
   path, the timestamp is more than 300 s from evmhot's clock, or the signature does not match, compared in constant
-  time, without saying which.
+  time, without saying which. evmhot's clock is the host's wall clock (Unix seconds, UTC), never a chain's block
+  time. A client MUST sign with wall-clock time too: a timestamp taken from a block is refused once that block is
+  more than 300 s from wall time, as on a forked chain whose head is behind. A test on a fork sets the fork's time to
+  now, or signs with wall time.
 - `REQ-CL-7` The list MUST hold the client's token deposits on every network, in the order they were recorded, with
   `status` `held` (no release), `releasing`, `swept` or `review` (`needs_review` or `failed`, with `review_kind`). An
   unknown `status`, a `limit` outside 1 to 500 or a malformed `cursor` is `400`. A cursor pages one reading of the list: a deposit
