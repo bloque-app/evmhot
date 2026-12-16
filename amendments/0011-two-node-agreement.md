@@ -2,7 +2,7 @@
 
 **Status:** proposal, not ruled, not built. `SPEC.md` is unchanged until it is ruled.
 **Target:** `SPEC.md` 0.2.15
-**Date:** 2026-12-16 (revised nine times the same day after review)
+**Date:** 2026-12-16 (revised ten times the same day after review)
 **Rulings applied:** R16 (`notes/RULINGS.md`): production runs on public RPC endpoints, and its safety comes from two
 independent nodes agreeing on one outcome. R16 has been the rule since 9 Nov. Only the sender check before a burn
 (`REQ-SW-17`) follows it today. This amendment says how the rest does (the queue's F-002b).
@@ -68,11 +68,16 @@ A **reader** is one operator, pinned for a whole unit of work: a range, a receip
   its receipts (A4). A pair is kept for as long as it agrees.
 - **Rotation.** The pairs of a network's operators are taken in one fixed order (for operators A, B, C: AB, BC, CA).
   After a disagreement the next attempt moves to the next pair at once. After 10 minutes of *not yet* it moves too,
-  but only for a *not yet* on a reader's side. The test: one reader **alone** causes it. Its head alone is short of
-  what the check needs while the other's isn't, it alone answers `null`, or its calls alone fail. A *not yet* that
-  both readers give alike, or that a rule gives, never moves a pair: both heads short of a floor, a receipt both place
-  above the detection height, a transaction both agree they haven't seen, a hold on a deposit with no block. So no caller of `verify_transfer`, which is unauthenticated, can churn the pass pair by asking about a made-up
-  hash.
+  but only for a *not yet* on a reader's side. The test: one reader **alone** causes it.
+  - **Heads.** Each reader's own head minus the offset is compared with what the check needs (the next range's end,
+    a receipt's block, a floor). The *not yet* is that reader's when its value is short and the other's isn't. This is
+    how the monitor leaves a pair whose one head is stuck low: the detection height (the minimum) holds the cursor
+    back, while the other reader's head alone would let it move.
+  - **Answers.** It alone answers `null`, or its calls alone fail.
+
+  A *not yet* that both readers give alike, or that a rule gives, never moves a pair: both heads short of what the
+  check needs, a transaction both agree they haven't seen, a hold on a deposit with no block. So no caller of
+  `verify_transfer`, which is unauthenticated, can churn the pass pair by asking about a made-up hash.
 - **Bound.** One bad operator sits in `n − 1` of the pairs, for `n` operators. So on *not yet* it can hold a check for
   up to `n − 1` rotation steps, 10 minutes each: up to 20 minutes with three operators. On disagreement the steps are
   immediate.
@@ -129,8 +134,9 @@ in full, each on its own:
 
 When the range doesn't agree:
 
-- **Not yet:** a reader's head is below `b`, it answers `null` for a block in the range, or its calls fail
-  (429s, timeouts, every endpoint of that operator cooled). Nothing is stored. The pass ends, and the range is read
+- **Not yet:** the detection height is below the next range's end, so no range is read; or a reader answers `null`
+  for a block in the range; or its calls fail (429s, timeouts, every endpoint of that operator cooled). A2's test says
+  which of these move the pair. Nothing is stored. The pass ends, and the range is read
   again next pass.
 - **Disagreement:** any field above differs. Nothing is stored, and the pair is replaced (A2).
 
@@ -197,10 +203,11 @@ replay, the gap scan's `--set-cursor`), so it is no bound. Instead:
 - When neither reader has the receipt (the hash-to-block index can be pruned), the row keeps its status, and the
   alert `deposit_block_unknown` names it. A `detected` row goes to review; a settled row is never sent there. The
   **exit** is the same command, given a block for that named row by an operator: it fills the row only when both
-  readers return that row's log (transaction hash and log index) in that block, from `eth_getLogs` over that one
-  block. Pruned nodes usually still serve a block's logs.
-- While a row that needs a block has none, A5 and A6's shortfall check are **not yet** for that address and token,
-  and the alert `deposit_block_unknown` is raised for it, so the hold is never silent. No `REQ-SW-3` zero counts
+  readers return that row's log (found by transaction hash and log index) in that block, from `eth_getLogs` over that
+  one block. The two logs must match whole, as in A3, `blockHash` included; the agreed `blockHash` is the one stored.
+  Pruned nodes usually still serve a block's logs.
+- While a row that needs a block has none, A5's `REQ-SW-3` path and A6's shortfall check are **not yet** for that
+  address and token, and the alert `deposit_block_unknown` is raised for it, so the hold is never silent. No `REQ-SW-3` zero counts
   there, and no owed-mode sweep or burn goes ahead.
 - Whole-balance sweeps use neither check, and still go ahead. Their group then settles by its recorded sweeps on a
   later zero balance (A5's second path, `finish_group`). The hold doesn't stop that, and needn't: `finish_group`
@@ -348,7 +355,7 @@ limit, is a check in the TEST canary (A9).
    - a token deposit with a `NULL` block and one reader's head days too low, before and after the backfill; a row
      whose receipt neither reader has, and the operator-given block that clears it; a settled row with a `NULL` block
      and no `sweeps` row, which the backfill leaves alone (A5);
-   - `verify_transfer` polled with a made-up hash: the pass pair doesn't move (A2);
+   - `verify_transfer` polled with a made-up hash: the pass pair doesn't move; one reader's head stuck low: it does (A2);
    - a gap-scan `--apply` with one reader wrong, and a `--block` above the agreed height.
 2. Run the backfill on each network (A5) before turning `agreement` on there, and clear any `deposit_block_unknown`.
    Turn it on in TEST with three named operators per network. Run a canary: one Polygon deposit and one Base deposit,
