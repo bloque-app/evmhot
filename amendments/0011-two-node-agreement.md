@@ -2,7 +2,7 @@
 
 **Status:** proposal, not ruled, not built. `SPEC.md` is unchanged until it is ruled.
 **Target:** `SPEC.md` 0.2.15
-**Date:** 2026-12-16 (revised six times the same day after review)
+**Date:** 2026-12-16 (revised seven times the same day after review)
 **Rulings applied:** R16 (`notes/RULINGS.md`): production runs on public RPC endpoints, and its safety comes from two
 independent nodes agreeing on one outcome. R16 has been the rule since 9 Nov. Only the sender check before a burn
 (`REQ-SW-17`) follows it today. This amendment says how the rest does (the queue's F-002b).
@@ -62,8 +62,9 @@ A **reader** is one operator, pinned for a whole unit of work: a range, a receip
   never to another operator. This needs a per-operator call path in the pool. Today's pool (`src/rpc_pool.rs`) gives
   each call to the next endpoint in turn and fails it over to any endpoint.
 - Every check below uses two readers with different operators.
-- **Which pairs.** Each network has a **pass pair**, which the monitor uses for ranges and the sweeper uses for its
-  pass: the pass height, A5's balances and the shortfall checks of A6. Each open intent has its own **intent pair** for
+- **Which pairs.** Each network has a **pass pair**, which the monitor uses for ranges, the sweeper uses for its
+  pass (the pass height, A5's balances and the shortfall checks of A6), and `verify_transfer` uses for its answers
+  (A6). A disagreement in any of them moves the pass pair. Each open intent has its own **intent pair** for
   its receipts (A4). A pair is kept for as long as it agrees.
 - **Rotation.** The pairs of a network's operators are taken in one fixed order (for operators A, B, C: AB, BC, CA).
   After a disagreement the next attempt moves to the next pair at once. After 10 minutes of *not yet* it moves too.
@@ -71,8 +72,9 @@ A **reader** is one operator, pinned for a whole unit of work: a range, a receip
   up to `n − 1` rotation steps, 10 minutes each: up to 20 minutes with three operators. On disagreement the steps are
   immediate.
 - **Height after a change.** A new pair's detection height (A3) can be lower than the last pair's. Nothing that has
-  happened is undone by that. The cursor never moves back: a lower height just waits. The bounds of A5 and A6
-  (`max(floor, cursor)`) refuse a read below what is already recorded. A window's block count (A4) keeps the highest agreed height it has seen.
+  happened is undone by that. The monitor never moves the cursor past the detection height, so a lower height just
+  waits. The floor of A5 refuses a balance read below what is already recorded. A window's block count (A4) keeps the
+  highest agreed height it has seen.
 
 ## A3: detection agrees on each range (`REQ-AG-3`)
 
@@ -169,18 +171,21 @@ the newest block, over every group and every target of that address and token, o
 - any recorded sweep;
 - any accepted burn.
 
-The block MUST also be at or above the network's **cursor** (`REQ-DT-1`). The cursor never moves back, and it is
-at or above the block of every deposit stored on that network, since the monitor and the gap scan both store first
-and move it after. That covers deposits stored before the block column existed, whose block is `NULL`: they have no
-block of their own to raise the floor, and the cursor stands in for it. So the A5 block is at or above
-`max(floor, cursor)`, and below that the check is **not yet**. Otherwise a reader with a head days too low, and an
-honest archive partner, could agree on a zero from before such a deposit for ten passes, and mark it swept with its
-funds still on the address.
+Below the floor the check is **not yet**. So a zero from before a deposit can't count, and a balance from before
+another group's sweep or burn can't either. Being recent, the block is also served by non-archive nodes; publicnode
+refuses archive state with a 403. A read that fails, or two reads that differ, count as no pass and settle nothing.
 
-Otherwise the check is **not yet**. So a zero from before a deposit can't count, and a balance from before another
-group's sweep or burn can't either. Being recent, it is also served by non-archive
-nodes; publicnode refuses archive state with a 403. A read that fails, or two reads that differ, count as no pass and
-settle nothing.
+**Deposits with no block.** Deposits stored before the block column existed have a `NULL` block, so they can't raise
+the floor. Nothing else stands in for them: the cursor can move back (`POST /evm/block_number`, a replay, the gap
+scan's `--set-cursor`), so it is no bound. Instead:
+
+- Before `agreement` turns on for a network, every `NULL` deposit row on it is backfilled: its block number and block
+  hash, from a receipt both readers of one pair agree on (A4).
+- While any `NULL` row remains on an address and token, A5 and A6's shortfall check are **not yet** for that address
+  and token. Its deposits wait; nothing settles or sweeps there on a floor that misses one of them.
+
+Otherwise a reader with a head days too low, and an honest archive partner, could agree on a zero from before such a
+deposit for ten passes, and mark it swept with its funds still on the address.
 
 ## A6: everything else that records something (`REQ-AG-6`)
 
@@ -216,14 +221,15 @@ settle nothing.
     agreed block hash. A native success rests on `to` and `value`, which no receipt or log carries.
 
   The receipt's block must be at or below the detection height (A4's wait). A missing receipt is **not yet**, for
-  native transfers too; today a native check can succeed with no receipt (`src/lib.rs`). The token symbol check, when
+  native transfers too, even when both readers agree they have no such transaction: "not found" depends on timing, so
+  it is never an error; today a native check can succeed with no receipt (`src/lib.rs`). The token symbol check, when
   the caller sends `token_symbol`, needs both readers too: a mismatch only one reader reports is **not yet**, never an
   error.
 
   The same holds for **every** answer, success or error. An error (a reverted status, no matching `Transfer` log, a
-  `to` or `value` that doesn't match, a transaction not found) needs both readers to agree on the facts behind it.
-  Anything else answers `200 {status: "pending", message}`: one reader alone, readers that disagree (which also
-  moves the pair, as in A2), or a receipt below neither reader's height. Today's early returns on one endpoint's answer
+  `to` or `value` that doesn't match) needs both readers to agree on the facts behind it, on a receipt at or below the
+  detection height. Anything else answers `200 {status: "pending", message}`: one reader alone, readers that disagree
+  (which also moves the pair, as in A2), a receipt above the detection height (A3), or no receipt. Today's early returns on one endpoint's answer
   don't survive under `agreement`. One reader can't turn a real transfer into an error, nor a false one into a
   success. That is a third shape, beside
   today's `{status: "success", …}` and `{status: "error", …}` (§9.1): a contract change. Callers must handle it by
@@ -232,8 +238,8 @@ settle nothing.
   balance too high hides a real shortfall. The sweep then pays this group's owed amount out of funds kept for deposits
   in review or failed, and the transfer succeeds on chain. Under `agreement`, a sweep in owed mode goes ahead only when
   both readers of the pass pair read a balance at or above what is owed, at the same block. That block is **A5's**:
-  the detection height of the pass, at or above `max(floor, cursor)` for the address and token. Below that the check
-  is **not yet**. The floor spans every group because what is owed does: every live group of the address and token, plus the
+  the detection height of the pass, at or above the floor of the address and token, with no `NULL` row left on it.
+  Otherwise the check is **not yet**. The floor spans every group because what is owed does: every live group of the address and token, plus the
   deposits in review or failed (`REQ-SW-14`). Under `per_transfer`, each deposit is its own group. Take a sibling
   deposit swept or burned at block Y by one pair, and another pair reading at X < Y. The balance at X still holds the
   sibling's funds, while what is owed already leaves them out. If the
@@ -317,9 +323,10 @@ limit, is a check in the TEST canary (A9).
    - stored decimals that differ from the configuration;
    - a native `verify_transfer` with one reader inflating `value`, a symbol mismatch from one reader, and one reader
      answering "not found" or a reverted status for a real transfer;
-   - a deposit with a `NULL` block and one reader's head days too low (the cursor bound of A5);
+   - a deposit with a `NULL` block and one reader's head days too low, before and after the backfill (A5);
    - a gap-scan `--apply` with one reader wrong, and a `--block` above the agreed height.
-2. Turn it on in TEST with three named operators per network. Run a canary: one Polygon deposit and one Base deposit,
+2. Backfill every `NULL` deposit block on each network (A5) before turning `agreement` on there.
+   Turn it on in TEST with three named operators per network. Run a canary: one Polygon deposit and one Base deposit,
    each detected, swept and settled with agreement on. Record the request counts per operator.
 3. Turn it on in production through a normal release.
 4. The startup log lists each network's operators, beside the client routing line.
